@@ -57,6 +57,23 @@ Set `SMIDDY_INSPECT=0` for both client and daemon to disable inspection and repl
 4. Type while connecting. Enter sends when connected. Backspace edits; Ctrl+C shelves a draft, Ctrl+U swaps it back. With no draft Ctrl+C cancels the current attempt locally, not necessarily provider billing. PgUp/PgDn scroll recent output; End follows the tail. Ctrl+Q detaches, discarding local drafts.
 5. Reopen with the same executable and profile. To change versions or refresh credentials, detach clients and run `target/release/smiddy stop` with that profile. It requests a drain, not a forced shutdown. Wait for the socket to disappear before starting again.
 
+## Continue Claude Code (billable, live behavior unverified)
+
+Run `python tests/claude.py target/release/smiddy` in the test environment below. A fake CLI reads a note, remembers it across daemon restart, then loses its history. No login or network provider is used.
+
+Use a separate private profile. Configure absolute paths to a trusted native Claude Code 2.1.341 executable, your canonical trusted project directory and your existing HOME. Review the project, account, managed settings and CLI permissions before enabling. Use the same login throughout; Smiddy does not store or verify account identity.
+
+```json
+{"provider":"claude","model":"haiku","max_tokens":4096,"enabled":false,
+ "claude":{"workspace":"/project","home":"/home/example","executable":"/opt/bin/claude","billing":"subscription-overage-possible"}}
+```
+
+Restart on provider changes. Set enabled true only if you accept subscription charges including possible overage. No spend cap: the required HTTP field max_tokens does not limit Claude. Only first-party Pro/Max CLI login is supported. Child processes receive a minimal environment, not API keys. Smiddy rejects project settings and MCP files in the workspace or ancestors, and user settings with environment overrides, key helpers, hooks or enabled plugins. It requests no MCP servers, disables hooks and asks Claude to deny actions needing prompts. Already permitted commands can still execute without confirmation. This is not a sandbox.
+
+You must verify executable ownership and permissions yourself. A turn is limited to five minutes, 128 KiB per JSON line and 8 MiB total. Exceeding a limit after dispatch locks the conversation. CLI stderr is discarded to avoid capturing sensitive diagnostics.
+
+Claude owns prompts, tools and transcripts. Smiddy keeps observed chunks, uses, results, denials, usage and gaps in its private trace, not hidden steps. Exact replay is unavailable for profiles containing Claude events. Missing history, cancellation or an uncertain external result after dispatch locks the conversation for inspection. Check the workspace, billing and surviving processes before starting another session. To disable new turns set enabled false. Drain and return to your original profile to roll back; never downgrade in place.
+
 ## Select OpenCode Go (billable, live access unverified)
 
 Try the same file question offline with `python tests/opencode_go.py target/release/smiddy` in the test environment below. It checks a simulated read and answer, restart, and denial. A live 403 remains unresolved. Check your key, Go subscription and model access before submitting again. Smiddy does not retry the denial.

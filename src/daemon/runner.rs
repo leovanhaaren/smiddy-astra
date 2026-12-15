@@ -49,11 +49,28 @@ impl Runner {
                 || !switches.is_some_and(|c| {
                     c.enabled
                         && c.provider == route.provider
+                        && c.claude == self.r.config.claude
                         && (!self.r.config.tools
                             || (c.tools && (!self.r.config.mutations || c.mutations)))
                 })
             {
                 return self.fail("Check route, configuration and credentials.");
+            }
+            if let Some(policy) = &self.r.config.claude {
+                let external = self.shared.borrow().db.external(self.a.session)?;
+                return match claude::run(policy, &self.a.text, external, |k, v| self.event(k, v))
+                    .await
+                {
+                    Ok(answer) => self.event("complete", json!({"text":answer})),
+                    Err(_) => {
+                        let (_, kind, ..) = self.shared.borrow().db.last(self.a.session)?;
+                        if uncertain(&kind) {
+                            self.event("unknown",json!({"text":"Claude history unavailable or outcome unknown. Check history and workspace. Start a new session."}))
+                        } else {
+                            self.fail("Check Claude version, login, policy and billing.")
+                        }
+                    }
+                };
             }
             if matches!(kind.as_str(), "plan" | "tool.result") {
                 let next = self.shared.borrow().db.pending(&self.turn)?;

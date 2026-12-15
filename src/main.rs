@@ -1,3 +1,4 @@
+mod claude;
 mod daemon;
 mod provider;
 mod replay;

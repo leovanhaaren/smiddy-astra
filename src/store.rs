@@ -14,6 +14,8 @@ pub fn hash(bytes: &[u8]) -> String {
 pub struct Config {
     #[serde(default, skip_serializing_if = "crate::provider::Provider::is_default")]
     pub provider: crate::provider::Provider,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude: Option<crate::claude::Policy>,
     pub model: String,
     pub max_tokens: u32,
     pub enabled: bool,
@@ -69,7 +71,7 @@ impl Store {
  CREATE INDEX IF NOT EXISTS timeline ON events(session,seq);
  CREATE UNIQUE INDEX IF NOT EXISTS admission ON events(attempt) WHERE kind='admitted';
  CREATE UNIQUE INDEX IF NOT EXISTS terminal ON events(attempt) WHERE kind IN ('complete','cancelled','failed','interrupted');")?;
-        ensure!(!db.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted','plan','tool.intent','tool.spawn','tool.output','tool.result','unknown')")?.exists([])?);
+        ensure!(!db.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted','plan','tool.intent','tool.spawn','tool.output','tool.result','unknown','claude.intent','claude.frame','claude.event','claude.use','claude.output','claude.result')")?.exists([])?);
         Ok(Self(db))
     }
     pub fn sessions(&self) -> Result<Vec<(i64, i64)>> {
@@ -91,6 +93,9 @@ impl Store {
                 Ok(hash(format!("{session}:{wall}:{attempt}").as_bytes()))
             },
         )?)
+    }
+    pub fn external(&self, session: i64) -> Result<Option<String>> {
+        Ok(self.0.query_row("SELECT json_extract(body,'$.session_id') FROM events WHERE session=? AND kind='claude.intent' ORDER BY seq DESC LIMIT 1",[session], |r|r.get(0)).optional()?)
     }
     pub fn last(&self, session: i64) -> Result<(i64, String, String, String)> {
         Ok(self
@@ -233,7 +238,7 @@ impl Store {
             let kind: String = row.get(2)?;
             let body: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
             let text: String = match kind.as_str() {
-                "admitted" | "failed" | "unknown" | "tool.intent" => {
+                "admitted" | "failed" | "unknown" | "tool.intent" | "claude.frame" => {
                     body["text"].as_str().unwrap_or_default().into()
                 }
                 "stream.frame" => body
@@ -248,7 +253,11 @@ impl Store {
             page.push(json!([
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
-                kind,
+                if kind.starts_with("claude.") {
+                    "stream.frame"
+                } else {
+                    &kind
+                },
                 text,
                 row.get::<_, i64>(4)?
             ]));
