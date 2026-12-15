@@ -153,10 +153,10 @@ struct Snapshot {
     mode: u32,
 }
 #[derive(PartialEq)]
-struct Stamp(u64, u64, i64, i64);
+struct Stamp(u64, u64, u64, i64, i64);
 fn stamp(file: &File) -> Result<Stamp> {
     let m = file.metadata()?;
-    Ok(Stamp(m.dev(), m.ino(), m.ctime(), m.ctime_nsec()))
+    Ok(Stamp(m.dev(), m.ino(), m.len(), m.ctime(), m.ctime_nsec()))
 }
 const OPEN: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
@@ -356,10 +356,11 @@ mod tests {
                 .unwrap()
         };
         let mut create = make("absent").stage().unwrap();
-        disk::write(&path, "external").unwrap();
+        // A size change is visible even on filesystems with coarse timestamps.
+        disk::write(&path, "other").unwrap();
         assert!(create.publish().is_err());
         drop(create);
-        let mut overwrite = make(&hash(b"external")).stage().unwrap();
+        let mut overwrite = make(&hash(b"other")).stage().unwrap();
         disk::write(&path, "modified").unwrap();
         assert!(overwrite.publish().is_err());
         drop(overwrite);
