@@ -44,8 +44,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        assert self.path == '/api/v1/chat/completions'
-        assert self.headers['Authorization'] == 'Bearer fixture-credential'
+        if getattr(self.server.lab, 'explabs', False):
+            assert self.path == '/v1/chat/completions'
+            assert self.headers['Authorization'] == 'Bearer fixture-explabs'
+        else:
+            assert self.path == '/api/v1/chat/completions'
+            assert self.headers['Authorization'] == 'Bearer fixture-credential'
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         lab = self.server.lab
         lab.requests.append(req)

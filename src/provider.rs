@@ -2,7 +2,7 @@
 mod tests;
 use crate::{store::hash, tools::Action};
 use anyhow::{Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -10,8 +10,28 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Provider {
+    #[default]
+    OpenRouter,
+    Explabs,
+}
+
+impl Provider {
+    pub fn is_default(&self) -> bool {
+        *self == Self::OpenRouter
+    }
+    fn reasoning(self) -> &'static str {
+        match self {
+            Self::OpenRouter => "reasoning",
+            Self::Explabs => "reasoning_content",
+        }
+    }
+}
+
 pub enum Reply {
-    Answer(String),
+    Answer(Value),
     Plan(Value),
 }
 
@@ -65,12 +85,27 @@ impl Call {
 #[derive(Clone)]
 pub struct Route {
     pub name: String,
+    pub provider: Provider,
     key: String,
     url: String,
     client: reqwest::Client,
 }
 impl Route {
-    pub fn load() -> Result<Self> {
+    pub fn load(provider: Provider) -> Result<Self> {
+        let (name, host, path, variable) = match provider {
+            Provider::OpenRouter => (
+                "openrouter/v1",
+                "openrouter.ai",
+                "/api/v1/chat/completions",
+                "OPENROUTER_API_KEY",
+            ),
+            Provider::Explabs => (
+                "explabs/v1",
+                "api.experientiallabs.ai",
+                "/v1/chat/completions",
+                "EXPLABS_API_KEY",
+            ),
+        };
         let mut builder = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
@@ -84,18 +119,26 @@ impl Route {
                 .tls_built_in_root_certs(false)
                 .add_root_certificate(reqwest::Certificate::from_pem(&pem)?);
             (
-                format!("loopback:{port}:{}", hash(&pem)),
-                "fixture-credential".into(),
-                format!("https://127.0.0.1:{port}/api/v1/chat/completions"),
+                match provider {
+                    Provider::OpenRouter => format!("loopback:{port}:{}", hash(&pem)),
+                    Provider::Explabs => format!("loopback:{name}:{port}:{}", hash(&pem)),
+                },
+                match provider {
+                    Provider::OpenRouter => "fixture-credential",
+                    Provider::Explabs => "fixture-explabs",
+                }
+                .into(),
+                format!("https://127.0.0.1:{port}{path}"),
             )
         } else {
             (
-                "openrouter/v1".into(),
-                env::var("OPENROUTER_API_KEY").unwrap_or_default(),
-                "https://openrouter.ai/api/v1/chat/completions".into(),
+                name.into(),
+                env::var(variable).unwrap_or_default(),
+                format!("https://{host}{path}"),
             )
         };
         Ok(Self {
+            provider,
             name,
             key,
             url,
@@ -120,7 +163,7 @@ impl Route {
             .send()
             .await?;
         ensure!(response.status() == 200, "request denied");
-        let mut stream = Stream::default();
+        let mut stream = Stream::new(self.provider);
         let mut line = vec![];
         let mut data = String::new();
         let mut total = 0;
@@ -163,6 +206,7 @@ impl Route {
     }
 }
 pub(crate) struct Stream {
+    provider: Provider,
     frame: Vec<Value>,
     pending: Vec<Value>,
     answer: String,
@@ -177,6 +221,7 @@ pub(crate) struct Stream {
 impl Default for Stream {
     fn default() -> Self {
         Self {
+            provider: Provider::default(),
             frame: vec![],
             pending: vec![],
             answer: String::new(),
@@ -191,9 +236,20 @@ impl Default for Stream {
     }
 }
 impl Stream {
+    pub fn new(provider: Provider) -> Self {
+        Self {
+            provider,
+            ..Self::default()
+        }
+    }
     fn settle(self, offered: &[Value]) -> Result<Reply> {
+        let mut body = json!({});
+        if self.provider == Provider::Explabs && !self.reason.is_empty() {
+            body["reasoning_content"] = Value::String(self.reason);
+        }
         if self.calls.is_empty() {
-            return Ok(Reply::Answer(self.answer));
+            body["text"] = Value::String(self.answer);
+            return Ok(Reply::Answer(body));
         }
         let mut ids = HashSet::new();
         let mut calls = vec![];
@@ -209,9 +265,10 @@ impl Stream {
                 json!({"type":"function","id":c.id,"function":{"name":c.name,"arguments":c.args}}),
             );
         }
-        Ok(Reply::Plan(
-            json!({"role":"assistant","content":self.answer,"tool_calls":calls}),
-        ))
+        body["role"] = json!("assistant");
+        body["content"] = Value::String(self.answer);
+        body["tool_calls"] = Value::Array(calls);
+        Ok(Reply::Plan(body))
     }
     fn flush(&mut self, commit: &mut impl FnMut(Value) -> Result<()>) -> Result<()> {
         if !self.frame.is_empty() {
@@ -257,7 +314,7 @@ impl Stream {
                 );
                 for (field, out, buf) in [
                     ("content", "text", &mut self.answer),
-                    ("reasoning", "reasoning", &mut self.reason),
+                    (self.provider.reasoning(), "reasoning", &mut self.reason),
                 ] {
                     if !d[field].is_null() {
                         let s = d[field].as_str().ok_or_else(|| anyhow::anyhow!("delta"))?;
@@ -380,6 +437,8 @@ impl Stream {
                     ensure!(!self.finish || text.is_empty());
                     if field == "text" {
                         self.answer.push_str(text);
+                    } else {
+                        self.reason.push_str(text);
                     }
                 }
             }

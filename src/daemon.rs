@@ -275,6 +275,17 @@ impl State {
         else {
             return Ok(status("invalid config.json"));
         };
+        if config.provider != self.route.provider
+            || (seq > 0
+                && self
+                    .db
+                    .revision(&self.db.admission(&last)?.unwrap().revision)?
+                    .config
+                    .provider
+                    != config.provider)
+        {
+            return Ok(status("unsafe input or route changed"));
+        }
         if !config.enabled {
             return Ok(status("Set enabled in config.json to send"));
         }
@@ -300,7 +311,7 @@ impl State {
                 };
                 if config.shell_env.values().flatten().any(|k| {
                     k.is_empty()
-                        || k == "OPENROUTER_API_KEY"
+                        || matches!(k.as_str(), "OPENROUTER_API_KEY" | "EXPLABS_API_KEY")
                         || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 }) {
                     return Ok(status("Check shell_env names"));
@@ -323,6 +334,8 @@ impl State {
                 || workspace.len() > 4096
                 || !Path::new(&workspace).is_absolute()
                 || config.model.is_empty()
+                || (config.provider == crate::provider::Provider::Explabs
+                    && config.model != "mimo-v2.6-flash")
                 || config.max_tokens == 0
                 || config.max_tokens > 65536
             {
@@ -412,7 +425,12 @@ async fn listen() -> Result<()> {
     }
     defaults()?;
     let db = Store::open()?;
-    let route = Route::load()?;
+    let provider = input("config.json", 4096)
+        .ok()
+        .and_then(|s| serde_json::from_str::<store::Config>(&s).ok())
+        .map(|config| config.provider)
+        .unwrap_or_default();
+    let route = Route::load(provider)?;
     let sessions = db.sessions()?;
     let shared = Rc::new(RefCell::new(State {
         db,

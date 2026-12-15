@@ -12,6 +12,8 @@ pub fn hash(bytes: &[u8]) -> String {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default, skip_serializing_if = "crate::provider::Provider::is_default")]
+    pub provider: crate::provider::Provider,
     pub model: String,
     pub max_tokens: u32,
     pub enabled: bool,
@@ -156,7 +158,12 @@ impl Store {
             )? {
                 return Ok(None);
             }
-            messages.push(json!({"role":"assistant","content":answer["text"]}));
+            let mut message = json!({"role":"assistant","content":answer["text"]});
+            if let Some(reason) = answer.get("reasoning_content") {
+                size += reason.to_string().len();
+                message["reasoning_content"] = reason.clone();
+            }
+            messages.push(message);
         }
         messages.push(json!({"role":"user","content":a.text}));
         let turn: String = self.0.query_row(
