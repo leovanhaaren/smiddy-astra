@@ -27,7 +27,7 @@ pub fn run(home: &Path) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?);
     let snapshot = source.0.unchecked_transaction()?;
-    ensure!(!snapshot.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted','unknown','plan','tool.intent','tool.spawn','tool.output','tool.result')")?.exists([])?);
+    ensure!(!snapshot.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted','unknown','plan','tool.intent','tool.spawn','tool.output','tool.result','observer.annotation','observer.gap')")?.exists([])?);
     let (turn,id,admitted):(String,String,i64)=snapshot.query_row(
         "SELECT turn,attempt,seq FROM events WHERE kind='admitted' AND (?1 IS NULL OR seq=?1) ORDER BY seq DESC LIMIT 1",
         [seq],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
@@ -41,7 +41,7 @@ pub fn run(home: &Path) -> Result<()> {
     let mut events = vec![];
     {
         let mut stmt = snapshot.prepare(
-            "SELECT seq,kind,body,offset_us FROM events WHERE attempt=? AND seq>? ORDER BY seq",
+            "SELECT seq,kind,body,offset_us FROM events WHERE attempt=? AND seq>? AND kind NOT IN ('observer.annotation','observer.gap') ORDER BY seq",
         )?;
         let mut rows = stmt.query((&id, admitted))?;
         while let Some(row) = rows.next()? {

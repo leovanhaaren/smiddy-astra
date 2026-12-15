@@ -19,7 +19,10 @@ use tokio::{
     time::timeout,
 };
 
+mod observer;
 struct State {
+    observer: observer::Slot,
+    loading: Rc<std::cell::Cell<bool>>,
     db: Store,
     route: Route,
     fault: bool,
@@ -104,6 +107,7 @@ fn descriptions(mutations: bool) -> Result<tools::Descriptions> {
 impl State {
     fn fault(&mut self) -> Value {
         self.fault = true;
+        self.observer = Default::default();
         for (_, (job, _)) in self.jobs.drain() {
             job.abort()
         }
@@ -421,6 +425,15 @@ async fn serve(mut socket: UnixStream, state: Shared) -> Result<()> {
     }
     let e: Envelope = serde_json::from_str(&line)?;
     ensure!(e.protocol == 1);
+    if let Command::Observer { mode } = e.command {
+        let reply = if observer::configure(&state, mode).await.is_ok() {
+            status("ok")
+        } else {
+            status("rejected")
+        };
+        socket.write_all(format!("{reply}\n").as_bytes()).await?;
+        return Ok(());
+    }
     let notify = state.borrow().changed.clone();
     let reply = |cmd| {
         let mut s = state.borrow_mut();
@@ -457,6 +470,8 @@ async fn listen() -> Result<()> {
     let shared = Rc::new(RefCell::new(State {
         db,
         route,
+        observer: Default::default(),
+        loading: Default::default(),
         jobs: Default::default(),
         generation: uuid::Uuid::new_v4().to_string(),
         fault: false,
@@ -494,7 +509,7 @@ async fn listen() -> Result<()> {
         let (stream,_)=res?;let state=shared.clone();task::spawn_local(async move{let _permit=permit;let _=timeout(Duration::from_secs(5),serve(stream,state)).await;});},
         _=tokio::time::sleep(Duration::from_millis(100))=>{}}
         let s = shared.borrow();
-        if s.draining && s.jobs.is_empty() {
+        if s.draining && s.jobs.is_empty() && s.observer.idle() {
             break;
         }
     }
