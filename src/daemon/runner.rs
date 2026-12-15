@@ -43,7 +43,11 @@ impl Runner {
                 .ok()
                 .and_then(|s| serde_json::from_str::<store::Config>(&s).ok());
             if route.name != self.r.route
-                || !switches.is_some_and(|c| c.enabled && (!self.r.config.tools || c.tools))
+                || !switches.is_some_and(|c| {
+                    c.enabled
+                        && (!self.r.config.tools
+                            || (c.tools && (!self.r.config.mutations || c.mutations)))
+                })
             {
                 return self.fail("Check route, configuration and credentials.");
             }
@@ -97,48 +101,53 @@ impl Runner {
             .shell_env
             .get(&self.a.workspace)
             .map_or(&[][..], Vec::as_slice);
-        self.event(
-            "tool.intent",
-            json!({"index":index,"id":call["id"],"text":name,"env":extra}),
-        )?;
-        let result =
-            tools::execute(
-                action,
-                Path::new(&self.a.workspace),
-                extra,
-                |progress| match progress {
-                    Progress::Spawn(pid) => {
-                        let mut info = json!({"index":index,"pgid":pid});
-                        if let Ok(boot) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
-                            info["boot"] = json!(boot.trim());
-                        }
-                        if let Some(ticks) = fs::read_to_string(format!("/proc/{pid}/stat"))
-                            .ok()
-                            .and_then(|s| {
-                                s.rsplit_once(')')?
-                                    .1
-                                    .split_whitespace()
-                                    .nth(19)?
-                                    .parse::<u64>()
-                                    .ok()
-                            })
-                        {
-                            info["start_ticks"] = json!(ticks);
-                        }
-                        self.event("tool.spawn", info)
+        let mut intent = json!({"index":index,"id":call["id"],"text":name,"env":extra});
+        let action = action
+            .prepare(Path::new(&self.a.workspace), &mut intent)
+            .await?;
+        if !route.safe(&intent.to_string()) {
+            self.fail("Unsafe tool plan.")?;
+            return Ok(false);
+        }
+        self.event("tool.intent", intent)?;
+        let result = tools::execute(
+            action,
+            Path::new(&self.a.workspace),
+            extra,
+            self.r.config.mutations,
+            |progress| match progress {
+                Progress::Spawn(pid) => {
+                    let mut info = json!({"index":index,"pgid":pid});
+                    if let Ok(boot) = fs::read_to_string("/proc/sys/kernel/random/boot_id") {
+                        info["boot"] = json!(boot.trim());
                     }
-                    Progress::Output(bytes) => {
-                        let text = String::from_utf8_lossy(bytes);
-                        let body = if route.safe(&text) {
-                            json!({"index":index,"preview":text})
-                        } else {
-                            json!({"index":index,"omitted":true})
-                        };
-                        self.event("tool.output", body)
+                    if let Some(ticks) = fs::read_to_string(format!("/proc/{pid}/stat"))
+                        .ok()
+                        .and_then(|s| {
+                            s.rsplit_once(')')?
+                                .1
+                                .split_whitespace()
+                                .nth(19)?
+                                .parse::<u64>()
+                                .ok()
+                        })
+                    {
+                        info["start_ticks"] = json!(ticks);
                     }
-                },
-            )
-            .await;
+                    self.event("tool.spawn", info)
+                }
+                Progress::Output(bytes) => {
+                    let text = String::from_utf8_lossy(bytes);
+                    let body = if route.safe(&text) {
+                        json!({"index":index,"preview":text})
+                    } else {
+                        json!({"index":index,"omitted":true})
+                    };
+                    self.event("tool.output", body)
+                }
+            },
+        )
+        .await;
         let Ok(value) = result else {
             self.event("unknown", unknown())?;
             return Ok(false);
