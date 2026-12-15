@@ -2,6 +2,7 @@ mod daemon;
 mod provider;
 mod replay;
 mod store;
+mod tools;
 mod trace;
 mod ui;
 use anyhow::{Result, bail, ensure};

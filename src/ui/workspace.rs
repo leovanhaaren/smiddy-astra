@@ -25,7 +25,7 @@ pub(super) struct Workspace {
 }
 impl Chat {
     fn blocked(&self) -> bool {
-        matches!(self.kind.as_str(), "interrupted" | "failed")
+        matches!(self.kind.as_str(), "interrupted" | "failed" | "unknown")
     }
     fn unread(&self) -> bool {
         self.complete > self.seen
@@ -34,6 +34,7 @@ impl Chat {
         let state = match self.kind.as_str() {
             "" => "empty",
             "admitted" | "stream.frame" | "intent" => "replying",
+            "plan" | "tool.intent" | "tool.spawn" | "tool.output" | "tool.result" => "tools",
             _ if self.blocked() => "needs you",
             "complete" => "",
             _ => "cancelled",

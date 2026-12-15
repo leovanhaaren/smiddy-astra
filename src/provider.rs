@@ -1,12 +1,66 @@
 #[cfg(test)]
 mod tests;
-use crate::store::hash;
+use crate::{store::hash, tools::Action};
 use anyhow::{Result, bail, ensure};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    collections::{BTreeMap, HashSet},
     env, fs,
     time::{Duration, Instant},
 };
+
+pub enum Reply {
+    Answer(String),
+    Plan(Value),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fragment {
+    index: u8,
+    id: Option<String>,
+    r#type: Option<String>,
+    function: Option<Function>,
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Function {
+    name: Option<String>,
+    arguments: Option<String>,
+}
+#[derive(Default)]
+struct Call {
+    id: String,
+    name: String,
+    args: String,
+}
+impl Call {
+    fn extend(&mut self, part: Fragment, key: &str) -> Result<()> {
+        ensure!(part.r#type.is_none_or(|t| t == "function"));
+        let fun = part.function.unwrap_or_default();
+        for (field, next) in [(&mut self.id, part.id), (&mut self.name, fun.name)] {
+            if let Some(value) = next {
+                ensure!(
+                    value.len() <= 256
+                        && !value.contains(key)
+                        && (field.is_empty() || value.is_empty() || value == *field)
+                );
+                if !value.is_empty() {
+                    *field = value;
+                }
+            }
+        }
+        if let Some(s) = fun.arguments {
+            let from = self
+                .args
+                .floor_char_boundary(self.args.len().saturating_sub(key.len()));
+            self.args.push_str(&s);
+            ensure!(self.args.len() <= 32768 && !self.args[from..].contains(key));
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 pub struct Route {
@@ -56,7 +110,8 @@ impl Route {
         request: Value,
         start: Instant,
         mut commit: impl FnMut(Value) -> Result<()>,
-    ) -> Result<String> {
+    ) -> Result<Reply> {
+        let enabled = request.get("tools").is_some();
         let mut response = self
             .client
             .post(&self.url)
@@ -95,7 +150,7 @@ impl Route {
                     )?;
                     data.clear();
                     if done {
-                        return Ok(stream.answer);
+                        return stream.settle(enabled);
                     }
                 } else if let Some(value) = field.strip_prefix("data:") {
                     data.push_str(value.strip_prefix(' ').unwrap_or(value));
@@ -112,6 +167,7 @@ pub(crate) struct Stream {
     pending: Vec<Value>,
     answer: String,
     reason: String,
+    calls: BTreeMap<u8, Call>,
     finish: bool,
     deadline: Instant,
     bytes: usize,
@@ -125,6 +181,7 @@ impl Default for Stream {
             pending: vec![],
             answer: String::new(),
             reason: String::new(),
+            calls: Default::default(),
             finish: false,
             deadline: Instant::now(),
             bytes: 0,
@@ -134,6 +191,28 @@ impl Default for Stream {
     }
 }
 impl Stream {
+    fn settle(self, enabled: bool) -> Result<Reply> {
+        if self.calls.is_empty() {
+            return Ok(Reply::Answer(self.answer));
+        }
+        ensure!(enabled);
+        let mut ids = HashSet::new();
+        let mut calls = vec![];
+        for (index, c) in self.calls {
+            ensure!(
+                index as usize == calls.len()
+                    && !c.id.trim().is_empty()
+                    && ids.insert(c.id.clone())
+            );
+            Action::parse(&c.name, &c.args)?;
+            calls.push(
+                json!({"type":"function","id":c.id,"function":{"name":c.name,"arguments":c.args}}),
+            );
+        }
+        Ok(Reply::Plan(
+            json!({"role":"assistant","content":self.answer,"tool_calls":calls}),
+        ))
+    }
     fn flush(&mut self, commit: &mut impl FnMut(Value) -> Result<()>) -> Result<()> {
         if !self.frame.is_empty() {
             commit(Value::Array(std::mem::take(&mut self.frame)))?;
@@ -165,8 +244,15 @@ impl Stream {
                 ensure!(
                     c["index"] == 0
                         && c["error"].is_null()
+                        && c["message"].is_null()
+                        && !matches!(
+                            c["native_finish_reason"].as_str(),
+                            Some("error" | "length" | "content_filter" | "max_tokens")
+                        )
+                        && d["error"].is_null()
                         && (d.is_object() || d.is_null())
-                        && d["tool_calls"].is_null()
+                        && d["refusal"].is_null()
+                        && (d["role"].is_null() || d["role"] == "assistant")
                         && d["function_call"].is_null()
                 );
                 for (field, out, buf) in [
@@ -183,10 +269,27 @@ impl Stream {
                         item[out] = json!(s);
                     }
                 }
+                if !d["tool_calls"].is_null() {
+                    let parts: Vec<Fragment> = serde_json::from_value(d["tool_calls"].clone())?;
+                    ensure!(!self.finish || parts.is_empty());
+                    for part in parts {
+                        ensure!(part.index < 16);
+                        self.calls
+                            .entry(part.index)
+                            .or_default()
+                            .extend(part, key)?;
+                    }
+                    item["tool_calls"] = d["tool_calls"].clone();
+                }
                 if !c["finish_reason"].is_null() {
-                    ensure!(c["finish_reason"] == "stop");
+                    let expected = if self.calls.is_empty() {
+                        "stop"
+                    } else {
+                        "tool_calls"
+                    };
+                    ensure!(c["finish_reason"] == expected);
                     self.finish = true;
-                    item["finish"] = json!("stop");
+                    item["finish"] = json!(expected);
                 }
             }
             if !v["usage"].is_null() {
@@ -208,7 +311,8 @@ impl Stream {
             && !done
             && (1..key.len()).any(|n| {
                 [&self.answer, &self.reason]
-                    .iter()
+                    .into_iter()
+                    .chain(self.calls.values().map(|c| &c.args))
                     .any(|s| s.as_bytes().ends_with(&key.as_bytes()[..n]))
             })
         {
