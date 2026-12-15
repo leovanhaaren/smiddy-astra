@@ -87,6 +87,9 @@ class Observer(unittest.TestCase):
             self.assertEqual(notes(l)[0]['observer'], 'builtin.test')
             self.assertEqual(notes(l)[0]['outcome'], 'pass')
             replay(l, 10)
+            terminal = l.query("select seq from events where kind='complete'")[0][0]
+            trace = subprocess.check_output([BIN, 'trace', str(terminal)], env=l.env, cwd=l.home)
+            self.assertNotIn(b'observer.annotation', trace)
             steps = l.query("""select sum(case when kind='stream.frame' then json_array_length(body) else 1 end)
                              from events where seq>(select seq from events where kind='observer.annotation')""")[0][0]
             t.wait('Loop passed.')

@@ -114,8 +114,8 @@ impl Drop for Process {
 impl Process {
     async fn start(path: String) -> Result<Self> {
         ensure!(Path::new(&path).is_absolute());
-        let mut child = task::spawn_blocking(move || {
-            tokio::process::Command::new(path)
+        let mut process = task::spawn_blocking(move || -> Result<Self> {
+            let mut child = tokio::process::Command::new(path)
                 .env_clear()
                 .env("PATH", "/usr/bin:/bin")
                 .process_group(0)
@@ -123,11 +123,11 @@ impl Process {
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
-                .spawn()
+                .spawn()?;
+            let output = BufReader::new(child.stdout.take().unwrap());
+            Ok(Self { child, output })
         })
         .await??;
-        let output = BufReader::new(child.stdout.take().unwrap());
-        let mut process = Self { child, output };
         let hello = json!({"version":1,"kinds":["bash.exit"],"line_bytes":LINE,"deadline_ms":1000,"queue":QUEUE});
         ensure!(process.exchange(hello).await? == json!({"version":1,"subscribe":["bash.exit"]}));
         Ok(process)
@@ -197,12 +197,7 @@ impl Process {
 
 pub(super) async fn configure(shared: &Shared, mode: String) -> Result<()> {
     let loading = shared.borrow().loading.clone();
-    ensure!(!loading.replace(true));
-    let result = replace(shared, mode).await;
-    loading.set(false);
-    result
-}
-async fn replace(shared: &Shared, mode: String) -> Result<()> {
+    let _guard = loading.try_lock()?;
     ensure!(!shared.borrow().draining && !shared.borrow().fault && shared.borrow().observer.idle());
     let candidate = match mode.as_str() {
         "off" => Mode::Off,

@@ -22,7 +22,7 @@ use tokio::{
 mod observer;
 struct State {
     observer: observer::Slot,
-    loading: Rc<std::cell::Cell<bool>>,
+    loading: Rc<tokio::sync::Mutex<()>>,
     db: Store,
     route: Route,
     fault: bool,
