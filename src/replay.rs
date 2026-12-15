@@ -35,7 +35,7 @@ pub fn run(home: &Path) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?);
     let snapshot = source.0.unchecked_transaction()?;
-    ensure!(!snapshot.prepare("SELECT 1 FROM events WHERE version!=1 OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted')")?.exists([])?);
+    ensure!(!snapshot.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted')")?.exists([])?);
     let (turn,id):(String,String)=snapshot.query_row(
         "SELECT turn,attempt FROM events WHERE kind='admitted' AND (?1 IS NULL OR seq=?1) ORDER BY seq DESC LIMIT 1",
         [seq],|r|Ok((r.get(0)?,r.get(1)?))
@@ -90,10 +90,11 @@ pub fn run(home: &Path) -> Result<()> {
     let order = hash(&serde_json::to_vec(&input)?);
     let fresh = Store::init(Connection::open_in_memory()?)?;
     fresh.admit(&turn, &a, &serde_json::to_string(&revision)?)?;
-    fresh.append(&turn, &id, "intent", 0, intent)?;
+    fresh.append(a.session, &turn, &id, "intent", 0, intent)?;
     let start = Instant::now();
     let (answer, done) = Stream::default().simulate(input, speed, |frame| {
         fresh.append(
+            a.session,
             &turn,
             &id,
             "stream.frame",
@@ -108,9 +109,9 @@ pub fn run(home: &Path) -> Result<()> {
     if kind == "complete" {
         ensure!(done && body == json!({"text":answer}));
     }
-    fresh.append(&turn, &id, &kind, us, body)?;
+    fresh.append(a.session, &turn, &id, &kind, us, body)?;
     ensure!(hash(&serde_json::to_vec(&pieces(&fresh, &id)?)?) == order);
-    let (_, state, ..) = fresh.last()?;
+    let (_, state, ..) = fresh.last(a.session)?;
     println!(
         "{}",
         json!({

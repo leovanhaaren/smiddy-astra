@@ -63,6 +63,8 @@ def startup():
                     if case == 'long':
                         assert l.call('submit', text='long') == 'accepted'
                         until(lambda: l.last() == 'complete')
+                        # Drain the setup PTY before asking its writer to quit.
+                        t.wait('from first')
                     t.close()
                 for _ in range(2 if SMOKE else 50):
                     samples.append(launch(l, case, run))

@@ -1,4 +1,5 @@
 mod inspector;
+mod workspace;
 use super::*;
 use ratatui::{
     crossterm::{
@@ -22,6 +23,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+use workspace::Workspace;
 
 fn receive(reader: &mut impl BufRead) -> Result<Value> {
     let mut s = String::new();
@@ -85,12 +87,14 @@ pub fn send(home: &Path, cmd: &Command, start: bool) -> Result<Value> {
 enum Update {
     Online,
     Page(Value),
-    Reply(String),
+    Reply(i64, String),
+    Created(Value),
     Offline,
     Fault,
 }
 fn watch(home: PathBuf, tx: SyncSender<Update>) {
     let mut after = 0;
+    let mut generation = String::new();
     let mut online = false;
     let mut launch = true;
     loop {
@@ -108,13 +112,27 @@ fn watch(home: PathBuf, tx: SyncSender<Update>) {
                 return;
             }
         }
-        if online && let Ok(page) = send(&home, &Command::Watch { after }, false) {
-            if let Some(rows) = page.as_array() {
+        if online
+            && let Ok(page) = send(
+                &home,
+                &Command::Watch {
+                    after,
+                    generation: generation.clone(),
+                },
+                false,
+            )
+        {
+            if let Some(rows) = page["rows"].as_array() {
+                if let Some(g) = page["generation"].as_str() {
+                    generation = g.into()
+                }
                 if let Some(row) = rows.last() {
-                    after = row[0].as_i64().unwrap();
-                    if tx.send(Update::Page(page)).is_err() {
-                        return;
-                    }
+                    after = row[0].as_i64().unwrap()
+                }
+                if (!rows.is_empty() || page.get("sessions").is_some())
+                    && tx.send(Update::Page(page)).is_err()
+                {
+                    return;
                 }
                 continue;
             }
@@ -128,9 +146,13 @@ fn watch(home: PathBuf, tx: SyncSender<Update>) {
         thread::sleep(Duration::from_secs(1));
     }
 }
-fn issue(home: PathBuf, cmd: Command, tx: SyncSender<Update>) {
+fn issue(session: i64, home: PathBuf, cmd: Command, tx: SyncSender<Update>) {
     thread::spawn(move || {
         let mut reply = send(&home, &cmd, false);
+        if matches!(cmd, Command::Create) {
+            let _ = tx.send(Update::Created(reply.unwrap_or_default()));
+            return;
+        }
         if reply.is_err()
             && let Command::Submit { id, .. } | Command::Retry { id, .. } = cmd
         {
@@ -141,7 +163,7 @@ fn issue(home: PathBuf, cmd: Command, tx: SyncSender<Update>) {
             .ok()
             .and_then(|v| v["status"].as_str())
             .unwrap_or("unknown");
-        let _ = tx.send(Update::Reply(msg.into()));
+        let _ = tx.send(Update::Reply(session, msg.into()));
     });
 }
 fn safe(s: &str) -> String {
@@ -157,16 +179,28 @@ fn safe(s: &str) -> String {
         })
         .collect()
 }
+#[derive(Default, Clone)]
+struct Transcript {
+    text: String,
+    turns: Vec<(usize, i64)>,
+    answer: Option<(usize, i64)>,
+}
 #[derive(Default)]
 struct Chat {
+    filter: String,
+    visible_answer: Option<i64>,
+    anchor: Option<i64>,
     draft: String,
     shelf: String,
     pending: Option<String>,
-    history: String,
+    history: Transcript,
     target: String,
     kind: String,
     notice: String,
-    online: bool,
+    seen: i64,
+    complete: i64,
+    inspector: Option<inspector::Inspector>,
+    frozen: Option<Transcript>,
     scroll: usize,
 }
 impl Chat {
@@ -178,56 +212,86 @@ impl Chat {
             self.draft.push(c)
         }
     }
-    fn update(&mut self, update: Update) {
-        match update {
-            Update::Online => self.online = true,
-            Update::Offline => self.online = false,
-            Update::Fault => self.notice = "storage fault".into(),
-            Update::Reply(msg) => {
-                if msg != "accepted"
-                    && let Some(old) = self.pending.take()
-                {
-                    self.draft.insert_str(0, &old);
-                }
-                self.pending = None;
-                self.notice = match msg.as_str() {
-                    "accepted" => String::new(),
-                    "unknown" => "Uncertain. Check history before sending again.".into(),
-                    _ => msg,
-                };
+    fn reply(&mut self, msg: String) {
+        if msg != "accepted"
+            && let Some(old) = self.pending.take()
+        {
+            self.draft.insert_str(0, &old);
+        }
+        self.pending = None;
+        self.notice = match msg.as_str() {
+            "accepted" => String::new(),
+            "unknown" => "Uncertain. Check history before sending again.".into(),
+            _ => msg,
+        };
+    }
+    fn row(&mut self, row: &Value) {
+        if let Some(view) = &mut self.inspector {
+            view.changed()
+        }
+        if row[2] == "complete" {
+            self.complete = row[0].as_i64().unwrap();
+            self.history.answer = Some((self.history.text.len(), self.complete));
+        }
+        self.target = row[1].as_str().unwrap().into();
+        self.kind = row[2].as_str().unwrap().into();
+        if matches!(self.notice.as_str(), "busy" | "not running" | "cancelled")
+            && matches!(
+                self.kind.as_str(),
+                "admitted" | "complete" | "failed" | "interrupted"
+            )
+        {
+            self.notice.clear();
+        }
+        let text = safe(row[3].as_str().unwrap());
+        let h = &mut self.history;
+        match self.kind.as_str() {
+            "admitted" => {
+                h.turns.push((h.text.len(), row[0].as_i64().unwrap()));
+                h.text.push_str(&format!("\nYou  {text}\n\nSmiddy  "))
             }
-            Update::Page(page) => {
-                for row in page.as_array().unwrap() {
-                    self.target = row[1].as_str().unwrap().into();
-                    self.kind = row[2].as_str().unwrap().into();
-                    if matches!(self.notice.as_str(), "busy" | "not running" | "cancelled")
-                        && matches!(
-                            self.kind.as_str(),
-                            "admitted" | "complete" | "failed" | "interrupted"
-                        )
-                    {
-                        self.notice.clear();
-                    }
-                    let text = safe(row[3].as_str().unwrap());
-                    match self.kind.as_str() {
-                        "admitted" => self.history.push_str(&format!("\nYou  {text}\n\nSmiddy  ")),
-                        "stream.frame" => self.history.push_str(&text),
-                        "failed" => self.history.push_str(&format!("\n{text}\n")),
-                        "interrupted" | "cancelled" => {
-                            self.history.push_str(&format!("\n[{}]\n", self.kind))
-                        }
-                        "complete" => self.history.push('\n'),
-                        _ => (),
-                    }
-                    if self.history.len() > 1_200_000 {
-                        let pos = self.history.ceil_char_boundary(600_000);
-                        self.history.drain(..pos);
-                    }
-                }
+            "stream.frame" => h.text.push_str(&text),
+            "failed" => h.text.push_str(&format!("\n{text}\n")),
+            "interrupted" | "cancelled" => h.text.push_str(&format!("\n[{}]\n", self.kind)),
+            "complete" => h.text.push('\n'),
+            _ => (),
+        }
+        if h.text.len() > 1_200_000 {
+            let pos = h.text.ceil_char_boundary(600_000);
+            h.text.drain(..pos);
+            let discard = h
+                .turns
+                .partition_point(|(start, _)| *start <= pos)
+                .saturating_sub(1);
+            h.turns.drain(..discard);
+            for (start, _) in &mut h.turns {
+                *start = start.saturating_sub(pos);
             }
+            h.answer = h
+                .answer
+                .and_then(|(end, seq)| end.checked_sub(pos).map(|p| (p, seq)));
         }
     }
-    fn draw(&self, f: &mut Frame) {
+    fn navigate(&mut self, code: KeyCode) {
+        match code {
+            KeyCode::PageUp => {
+                let history = self.frozen.get_or_insert_with(|| self.history.clone());
+                self.scroll = (self.scroll + 8).min(history.text.len())
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_sub(8);
+                if self.scroll == 0 {
+                    self.frozen = None;
+                }
+            }
+            KeyCode::End => {
+                self.scroll = 0;
+                self.frozen = None;
+            }
+            _ => (),
+        }
+    }
+    fn draw(&mut self, f: &mut Frame, online: bool, info: String, workspace: bool) {
         let [head, body, editor, hint] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Min(0),
@@ -235,7 +299,7 @@ impl Chat {
             Constraint::Length(1),
         ])
         .areas(f.area());
-        let status = if !self.online {
+        let status = if !online {
             "Connecting - check profile or daemon if delayed"
         } else if !self.notice.is_empty() {
             &self.notice
@@ -249,13 +313,30 @@ impl Chat {
             }
         };
         f.render_widget(
-            Line::from(vec![" smiddy  ".cyan().bold(), status.into()]),
+            Line::from(vec![
+                " smiddy  ".cyan().bold(),
+                status.into(),
+                info.yellow(),
+            ]),
             head,
         );
+        self.transcript(f, body);
+        self.editor(f, editor, hint, workspace)
+    }
+    fn transcript(&mut self, f: &mut Frame, mut body: Rect) {
+        // Keep one wrap grid across the composer and the narrower detail pane.
+        if self.frozen.is_some() {
+            if f.area().width >= 100 {
+                body.width = body.width.min(f.area().width - 32);
+            }
+            body.height = body.height.min(f.area().height.saturating_sub(3));
+        }
         let width = body.width.max(1) as usize;
         let mut lines = Vec::new();
         let wanted = body.height as usize + self.scroll;
-        for line in self.history.split('\n').rev() {
+        let history = self.frozen.as_ref().unwrap_or(&self.history);
+        let mut offset = history.text.len();
+        for line in history.text.rsplit('\n') {
             let mut chunks = Vec::new();
             let (mut begin, mut used) = (0, 0);
             for (i, g) in line.grapheme_indices(true) {
@@ -267,7 +348,12 @@ impl Chat {
                 used += g.width();
             }
             chunks.push(&line[begin..]);
-            lines.extend(chunks.into_iter().rev().map(Line::raw));
+            for chunk in chunks.into_iter().rev() {
+                let end = offset;
+                lines.push((end - chunk.len(), end, Line::raw(chunk)));
+                offset = offset.saturating_sub(chunk.len());
+            }
+            offset = offset.saturating_sub(1);
             if lines.len() >= wanted {
                 break;
             }
@@ -276,13 +362,37 @@ impl Chat {
             .len()
             .saturating_sub(body.height as usize)
             .min(self.scroll);
+        self.scroll = start;
+        let bottom = lines.get(start).map_or(0, |l| l.1);
+        let top = lines
+            .get(
+                (start + body.height as usize)
+                    .saturating_sub(1)
+                    .min(lines.len().saturating_sub(1)),
+            )
+            .map_or(0, |l| l.0);
+        self.visible_answer = history
+            .answer
+            .filter(|(end, _)| *end >= top && *end <= bottom)
+            .map(|(_, seq)| seq);
+        self.anchor = self.frozen.as_ref().and_then(|_| {
+            history
+                .turns
+                .iter()
+                .rev()
+                .find(|(pos, _)| *pos <= top)
+                .map(|(_, seq)| *seq)
+        });
         let mut visible: Vec<_> = lines
             .into_iter()
             .skip(start)
             .take(body.height as usize)
+            .map(|(_, _, line)| line)
             .collect();
         visible.reverse();
         f.render_widget(Paragraph::new(visible), body);
+    }
+    fn editor(&self, f: &mut Frame, editor: Rect, hint: Rect, workspace: bool) {
         let sanitized = safe(&self.draft);
         let mut draft = sanitized.as_str();
         let max = editor.width.saturating_sub(3) as usize;
@@ -310,6 +420,11 @@ impl Chat {
         } else {
             help.to_owned()
         };
+        let help = if workspace {
+            format!("{}  Ctrl+P list", help.replace("   ", "  "))
+        } else {
+            help
+        };
         f.render_widget(help, hint);
     }
 }
@@ -317,37 +432,25 @@ pub fn run(home: PathBuf) -> Result<()> {
     let mut terminal = ratatui::init();
     let result = (|| -> Result<()> {
         execute!(std::io::stdout(), EnableBracketedPaste)?;
-        let mut chat = Chat::default();
+        let mut app = Workspace::new();
         let (tx, rx) = mpsc::sync_channel(8);
-        terminal.draw(|f| chat.draw(f))?;
+        terminal.draw(|f| app.draw(f))?;
         let args = (home.clone(), tx.clone());
         thread::spawn(move || watch(args.0, args.1));
-        let mut inspector: Option<inspector::Inspector> = None;
+
         let mut dirty = false;
         loop {
             for u in rx.try_iter().take(8) {
-                if let Some(view) = &mut inspector
-                    && matches!(u, Update::Page(_) | Update::Online)
-                {
-                    view.changed();
-                }
-                chat.update(u);
-                dirty = true
+                app.update(u);
+                dirty = true;
             }
-            if let Some(view) = &mut inspector
-                && !view.tick(&mut dirty)
-            {
-                inspector = None;
-            }
+            app.tick(&mut dirty);
             if dirty {
-                terminal.draw(|f| {
-                    if let Some(view) = &mut inspector {
-                        view.draw(f)
-                    } else {
-                        chat.draw(f)
-                    }
-                })?;
-                dirty = false
+                terminal.draw(|f| app.draw(f))?;
+                if terminal.size()?.height >= 5 {
+                    app.ack(&home);
+                }
+                dirty = false;
             }
             if !event::poll(Duration::from_millis(12))? {
                 continue;
@@ -355,9 +458,9 @@ pub fn run(home: PathBuf) -> Result<()> {
             dirty = true;
             let k = match event::read()? {
                 Event::Key(k) => k,
-                Event::Paste(text) if inspector.is_none() => {
+                Event::Paste(text) if app.editing() => {
                     for c in safe(&text).replace('\n', " ").chars() {
-                        chat.type_char(c)
+                        app.chat().type_char(c)
                     }
                     continue;
                 }
@@ -367,38 +470,24 @@ pub fn run(home: PathBuf) -> Result<()> {
                 continue;
             }
             let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl && k.code == KeyCode::Char('q') {
+                return Ok(());
+            }
+            if app.handle(ctrl, k.code, &home, &tx) {
+                continue;
+            }
             let id = || uuid::Uuid::new_v4().to_string();
+            let online = app.online;
+            let session = app.active;
+            let chat = app.chat();
             let target = chat.target.clone();
             let cmd = match (ctrl, k.code) {
-                (true, KeyCode::Char('q')) => return Ok(()),
-                (true, KeyCode::Char('o')) if trace::enabled() => {
-                    inspector = if inspector.is_none() {
-                        Some(inspector::Inspector::open(home.clone()))
-                    } else {
-                        None
-                    };
-                    continue;
-                }
-                (_, code) if inspector.is_some() => {
-                    if let Some(view) = &mut inspector {
-                        view.key(code);
-                    }
-                    continue;
-                }
-                (_, KeyCode::PageUp) => {
-                    chat.scroll = chat.scroll.saturating_add(8).min(chat.history.len());
-                    continue;
-                }
-                (_, KeyCode::PageDown) => {
-                    chat.scroll = chat.scroll.saturating_sub(8);
-                    continue;
-                }
-                (_, KeyCode::End) => {
-                    chat.scroll = 0;
-                    continue;
-                }
                 (false, KeyCode::Char(c)) => {
                     chat.type_char(c);
+                    continue;
+                }
+                (false, KeyCode::Backspace) => {
+                    chat.draft.pop();
                     continue;
                 }
                 _ if chat.pending.is_some() => continue,
@@ -410,22 +499,23 @@ pub fn run(home: PathBuf) -> Result<()> {
                     std::mem::swap(&mut chat.shelf, &mut chat.draft);
                     continue;
                 }
-                (true, KeyCode::Char('c')) if chat.online => Command::Cancel { target },
+                (true, KeyCode::Char('c')) if online => Command::Cancel { session, target },
                 (true, KeyCode::Char('r'))
-                    if chat.kind == "interrupted" && chat.online && chat.draft.is_empty() =>
+                    if chat.kind == "interrupted" && online && chat.draft.is_empty() =>
                 {
-                    Command::Retry { id: id(), target }
+                    Command::Retry {
+                        session,
+                        id: id(),
+                        target,
+                    }
                 }
-                (false, KeyCode::Enter) if chat.online && !chat.draft.trim().is_empty() => {
+                (false, KeyCode::Enter) if online && !chat.draft.trim().is_empty() => {
                     Command::Submit {
+                        session,
                         id: id(),
                         text: std::mem::take(&mut chat.draft),
                         workspace: env::current_dir()?.to_string_lossy().into_owned(),
                     }
-                }
-                (false, KeyCode::Backspace) => {
-                    chat.draft.pop();
-                    continue;
                 }
                 _ => continue,
             };
@@ -434,7 +524,7 @@ pub fn run(home: PathBuf) -> Result<()> {
                 _ => String::new(),
             });
             chat.notice.clear();
-            issue(home.clone(), cmd, tx.clone());
+            issue(session, home.clone(), cmd, tx.clone());
         }
     })();
     let _ = execute!(std::io::stdout(), DisableBracketedPaste);

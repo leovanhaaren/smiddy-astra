@@ -24,7 +24,8 @@ struct State {
     route: Route,
     fault: bool,
     draining: bool,
-    job: Option<(AbortHandle, Instant)>,
+    jobs: std::collections::HashMap<i64, (AbortHandle, Instant)>,
+    generation: String,
     changed: Rc<Notify>,
 }
 type Shared = Rc<RefCell<State>>;
@@ -60,24 +61,44 @@ fn active(kind: &str) -> bool {
 impl State {
     fn fault(&mut self) -> Value {
         self.fault = true;
-        if let Some((job, _)) = self.job.take() {
+        for (_, (job, _)) in self.jobs.drain() {
             job.abort()
         }
         self.changed.notify_waiters();
         status("storage fault")
     }
-    fn event(&self, turn: &str, id: &str, kind: &str, start: Instant, body: Value) -> Result<()> {
-        self.db
-            .append(turn, id, kind, start.elapsed().as_micros() as u64, body)?;
+    fn metadata_changed(&mut self) {
+        self.generation = uuid::Uuid::new_v4().to_string();
+        self.changed.notify_waiters();
+    }
+    fn event(
+        &self,
+        session: i64,
+        turn: &str,
+        id: &str,
+        kind: &str,
+        start: Instant,
+        body: Value,
+    ) -> Result<()> {
+        self.db.append(
+            session,
+            turn,
+            id,
+            kind,
+            start.elapsed().as_micros() as u64,
+            body,
+        )?;
         self.changed.notify_waiters();
         Ok(())
     }
     fn start(&mut self, shared: Shared, turn: String, a: Admission) -> Result<()> {
         let start = Instant::now();
         let id = a.id.clone();
+        let session = a.session;
         let r = self.db.revision(&a.revision)?;
         let Some(request) = self.db.request(&a, &r)? else {
             return self.event(
+                session,
                 &turn,
                 &id,
                 "failed",
@@ -91,6 +112,7 @@ impl State {
             || !matches!(input("config.json",4096).ok().and_then(|s|serde_json::from_str::<store::Config>(&s).ok()),Some(c) if c.enabled)
         {
             return self.event(
+                session,
                 &turn,
                 &id,
                 "failed",
@@ -100,12 +122,14 @@ impl State {
         }
         let intent = json!({"adapter":"chat/1","cutoff":a.cutoff,"history":"complete-by-seq","revision":a.revision,"sha256":hash(bytes.as_bytes())});
         let route = self.route.clone();
-        self.event(&turn, &id, "intent", start, intent)?;
+        self.event(session, &turn, &id, "intent", start, intent)?;
         let handle = task::spawn_local(async move {
             let result = route
                 .run(request, start, |frame| {
                     let mut s = shared.borrow_mut();
-                    if s.event(&turn, &id, "stream.frame", start, frame).is_err() {
+                    if s.event(session, &turn, &id, "stream.frame", start, frame)
+                        .is_err()
+                    {
                         s.fault();
                         bail!("storage")
                     };
@@ -113,7 +137,7 @@ impl State {
                 })
                 .await;
             let mut s = shared.borrow_mut();
-            s.job = None;
+            s.jobs.remove(&session);
             if s.fault {
                 return;
             }
@@ -124,11 +148,11 @@ impl State {
                     json!({"text":"Request failed or incomplete. Check access and stream."}),
                 ),
             };
-            if s.event(&turn, &id, kind, start, body).is_err() {
+            if s.event(session, &turn, &id, kind, start, body).is_err() {
                 s.fault();
             }
         });
-        self.job = Some((handle.abort_handle(), start));
+        self.jobs.insert(session, (handle.abort_handle(), start));
         Ok(())
     }
     fn command(&mut self, shared: Shared, cmd: Command) -> Result<Value> {
@@ -146,8 +170,37 @@ impl State {
                 Ok(status("disabled"))
             };
         }
-        if let Command::Watch { after } = cmd {
-            return self.db.page(after);
+        if let Command::Watch { after, generation } = cmd {
+            let mut out = json!({"rows":self.db.page(after)?});
+            if generation != self.generation {
+                out["generation"] = json!(self.generation);
+                out["sessions"] = json!(self.db.sessions()?);
+            }
+            return Ok(out);
+        }
+        if let Command::Seen { session, seq } = cmd {
+            if self.db.0.execute("UPDATE sessions SET seen=?2 WHERE id=?1 AND seen<?2 AND EXISTS(SELECT 1 FROM events WHERE session=?1 AND seq=?2 AND kind='complete')",[session,seq])?>0{
+                self.metadata_changed();
+            }
+            return Ok(status("ok"));
+        }
+        if let Command::Create = cmd {
+            if self.draining {
+                return Ok(status("busy"));
+            }
+            if self
+                .db
+                .0
+                .query_row("SELECT max(id) FROM sessions", [], |r| r.get::<_, i64>(0))?
+                >= 10000
+            {
+                return Ok(status("session limit"));
+            }
+            self.db
+                .0
+                .execute("INSERT INTO sessions DEFAULT VALUES", [])?;
+            self.metadata_changed();
+            return Ok(json!({"session":self.db.0.last_insert_rowid()}));
         }
         if let Command::Status { id } = cmd {
             return Ok(status(if self.db.admission(&id)?.is_some() {
@@ -156,14 +209,28 @@ impl State {
                 "unknown"
             }));
         }
-        let (seq, kind, turn, last) = self.db.last()?;
-        if let Command::Cancel { target } = cmd {
+        let session = match &cmd {
+            Command::Submit { session, .. }
+            | Command::Retry { session, .. }
+            | Command::Cancel { session, .. } => *session,
+            _ => unreachable!(),
+        };
+        if !self
+            .db
+            .0
+            .prepare("SELECT 1 FROM sessions WHERE id=?")?
+            .exists([session])?
+        {
+            return Ok(status("unknown session"));
+        }
+        let (seq, kind, turn, last) = self.db.last(session)?;
+        if let Command::Cancel { target, .. } = cmd {
             if target != last || !active(&kind) {
                 return Ok(status("not running"));
             }
-            let (handle, start) = self.job.take().unwrap();
+            let (handle, start) = self.jobs.remove(&session).unwrap();
             handle.abort();
-            self.event(&turn, &target, "cancelled", start, json!({}))?;
+            self.event(session, &turn, &target, "cancelled", start, json!({}))?;
             return Ok(status("cancelled"));
         }
         let digest = hash(&serde_json::to_vec(&cmd)?);
@@ -172,8 +239,9 @@ impl State {
                 id,
                 text,
                 workspace,
+                ..
             } => (id, text, workspace, None),
-            Command::Retry { id, target } => (id, String::new(), String::new(), Some(target)),
+            Command::Retry { id, target, .. } => (id, String::new(), String::new(), Some(target)),
             _ => unreachable!(),
         };
         if uuid::Uuid::parse_str(&id).is_err() {
@@ -247,6 +315,7 @@ impl State {
             return Ok(status("unsafe input or route changed"));
         }
         let a = Admission {
+            session,
             id,
             digest,
             revision: hash(rev.as_bytes()),
@@ -282,7 +351,7 @@ async fn serve(mut socket: UnixStream, state: Shared) -> Result<()> {
         s.command(state.clone(), cmd).unwrap_or_else(|_| s.fault())
     };
     let mut out = reply(e.command.clone());
-    if out.as_array().is_some_and(Vec::is_empty) {
+    if out["rows"].as_array().is_some_and(Vec::is_empty) && out.get("generation").is_none() {
         let _ = timeout(Duration::from_secs(2), notify.notified()).await;
         out = reply(e.command);
     }
@@ -303,23 +372,32 @@ async fn listen() -> Result<()> {
     defaults()?;
     let db = Store::open()?;
     let route = Route::load()?;
-    let (.., kind, turn, id) = db.last()?;
+    let sessions = db.sessions()?;
     let shared = Rc::new(RefCell::new(State {
         db,
         route,
-        job: None,
+        jobs: Default::default(),
+        generation: uuid::Uuid::new_v4().to_string(),
         fault: false,
         draining: false,
         changed: Rc::new(Notify::new()),
     }));
     let listener = UnixListener::bind(socket)?;
-    {
+    for (session, _) in sessions {
         let mut s = shared.borrow_mut();
+        let (.., kind, turn, id) = s.db.last(session)?;
         if kind == "admitted" {
             let a = s.db.admission(&id)?.unwrap();
             s.start(shared.clone(), turn, a)?
         } else if active(&kind) {
-            s.db.append(&turn, &id, "interrupted", 0, json!({"restart":true}))?
+            s.db.append(
+                session,
+                &turn,
+                &id,
+                "interrupted",
+                0,
+                json!({"restart":true}),
+            )?
         }
     }
     let slots = std::sync::Arc::new(Semaphore::new(64));
@@ -329,7 +407,7 @@ async fn listen() -> Result<()> {
         let (stream,_)=res?;let state=shared.clone();task::spawn_local(async move{let _permit=permit;let _=timeout(Duration::from_secs(5),serve(stream,state)).await;});},
         _=tokio::time::sleep(Duration::from_millis(100))=>{}}
         let s = shared.borrow();
-        if s.draining && s.job.is_none() {
+        if s.draining && s.jobs.is_empty() {
             break;
         }
     }

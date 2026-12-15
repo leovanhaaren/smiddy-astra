@@ -1,5 +1,6 @@
 """Local TLS peer and real terminal driver. Run with Python 3.11+ and OpenSSL 3."""
 import contextlib
+import errno
 import fcntl
 import http.server
 import json
@@ -63,7 +64,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             self.wfile.write(b': connected\n\n')
             lab.data = clock()
-            if mode == 'secret':
+            if mode.startswith('capacity:') and hasattr(lab, 'produce'):
+                lab.produce(mode, send)
+            elif mode == 'secret':
                 send(delta('fixture-'))
                 send(delta('credential'))
             elif mode == 'long':
@@ -99,10 +102,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Terminal:
-    def __init__(self, lab):
+    def __init__(self, lab, cols=80, rows=24):
         self.fd, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))
-        self.screen = pyte.Screen(80, 24)
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+        self.screen = pyte.Screen(cols, rows)
         self.stream = pyte.ByteStream(self.screen)
         self.raw = bytearray()
         self.start = clock()
@@ -131,8 +134,20 @@ class Terminal:
     def close(self):
         if self.process.poll() is None:
             self.key('\x11')
+            # Drain unread draws so a full PTY cannot block the writer before Ctrl+Q.
+            def exited():
+                if self.process.poll() is not None:
+                    return True
+                if select.select([self.fd], [], [], .01)[0]:
+                    try:
+                        os.read(self.fd, 65536)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:  # Linux closes the slave with EIO.
+                            raise
+                return False
+
             try:
-                until(lambda: self.process.poll() is not None, 3)
+                until(exited, 3)
                 assert self.process.returncode == 0
             except TimeoutError:
                 self.process.kill()

@@ -1,6 +1,6 @@
 # smiddy
 
-A terminal conversation you can leave running. One session per profile for now.
+A terminal conversation you can leave running. Concurrent sessions share a daemon, not conversation history.
 Requires current stable Rust on macOS or Linux.
 
 ## Try it without an account
@@ -17,15 +17,33 @@ The exercise opens the same conversation again and changes the system prompt fro
 Wait for the first answer, then send another question and compare the endings.
 Use Ctrl+Q to leave each visit. The exercise removes its temporary data after visit three.
 
+## Switch while typing
+
+In the exercise above, send a message, start a draft and press Ctrl+P.
+Press n to add a session without moving the selection. Down selects it. Enter focuses detail; Enter again opens the chat.
+Type another draft. Look for an unread answer in Ctrl+P, move Up and press Enter twice to return.
+At 100 columns or wider the list includes a preview. Below that, Enter or Right shows detail; Esc or Left returns.
+Filter by session number with / then digits and Enter. Esc clears the filter. Ctrl+P backs out without switching.
+The client starts in #1 on each launch. Drafts, shelves, filters and scroll positions stay local until detach.
+
+Unread counts sessions with a completed answer not yet seen. Displaying its end in chat or focused detail saves a shared seen-through marker; a preview alone does not.
+“needs you” means the latest attempt failed or was interrupted. Reading does not dismiss it.
+One request can run per session. A busy response keeps your text. Each new session uses the same profile settings.
+
+Before upgrading, stop the daemon and back up the profile. Existing events belong to #1.
+Set `SMIDDY_WORKSPACE=0` on a new client to hide Workspace and use #1 alone. Background work continues.
+Older builds cannot separate histories and reject logs with events outside #1. Use the switch rather than downgrading or restoring stale data over new work.
+
 ## Inspect and replay
 
-Ctrl+O opens the newest turn and returns to chat without losing your draft.
+Ctrl+O opens the selected session at the newest turn or your scrolled position. Ctrl+O again returns to the previous focus.
+A navigated Inspector keeps its selection across switches until you back out or move the transcript.
 Up/Down move between turns. Enter or Right opens the step's attempt; Up/Down here move between admissions, including retries.
 Open again to browse events and individual chunks. The header shows #sequence:ordinal (zero-based within a frame) and microseconds from attempt start, not time since the previous chunk.
 Enter shows escaped JSON for that selection. Admissions include pinned settings and prompt; complete events reference the streamed answer instead of repeating it.
 Use PgUp/PgDn for long values, Left or Esc to back out one level, End to follow new events. The trace can contain private text.
 
-Run `smiddy replay 10` with the same profile to simulate the latest recorded request at 10×, or `smiddy replay 1 7` for original pacing from admission #7.
+Run `smiddy replay 10` with the same profile to simulate the latest recorded request across all sessions at 10×, or `smiddy replay 1 7` for original pacing from admission #7.
 This reads a snapshot and writes to a fresh in-memory log, without starting a daemon or contacting a provider.
 It checks the rebuilt request digest, normalized fragment order (including timing) and settlement. It does not reconstruct HTTP bytes.
 An unsettled prefix replays as interrupted, including a snapshot taken mid-reply. Recorded failures stay failed. Unsupported versions, missing intent or omitted data prevent exact replay.
@@ -41,11 +59,11 @@ Set `SMIDDY_INSPECT=0` for both client and daemon to disable inspection and repl
 
 ## Boundaries
 
-The daemon serializes one conversation and its SQLite writes on one runtime thread. It records admission before dispatch intent, intent before HTTP, and timed frame groups before display. A durable admission without intent can start after restart. An intent without settlement becomes interrupted: Ctrl+R retries the latest interrupted attempt with the original inputs and **may cost again**. Never assume an uncertain submission failed; check the transcript before sending again. Only complete pairs enter history. A storage fault stops dispatch; fix storage and restart to recover. Keep the whole profile private, including WAL files. Back up the directory with the daemon stopped. No power-loss guarantee.
+The daemon runs one serial loop per active session and serializes SQLite writes on one runtime thread. It records admission before dispatch intent, intent before HTTP, and timed frame groups before display. A durable admission without intent can start after restart. An intent without settlement becomes interrupted: Ctrl+R retries the latest interrupted attempt with the original inputs and **may cost again**. Never assume an uncertain submission failed; check the transcript before sending again. Only complete pairs enter history. A storage fault stops dispatch; fix storage and restart to recover. Keep the whole profile private, including WAL files. Back up the directory with the daemon stopped. No power-loss guarantee.
 
 The OpenRouter route uses streaming Chat Completions, not tools. The local exercise uses the same decoder, a separate loopback-only certificate and a dummy credential. Offline tests do not certify live access. Transport errors and headers stay out of the log; known key matches are rejected or marked omitted. Arbitrary text can still contain secrets. Trust the profile, its ancestors and processes running as your user. This is not a sandbox.
 
-Limits: 32 KiB draft and system prompt each, 512 KiB per answer or reasoning stream, 8 MB response, 5 minutes per request. The client keeps a rolling window of recent text; older events stay on disk. Use a fresh profile if history exceeds local or model limits. There is no automatic pruning.
+Limits: 32 KiB draft and system prompt each, 512 KiB per answer or reasoning stream, 8 MB response, 5 minutes per request. Up to 10,000 sessions. The client reads all conversation projections on attach and keeps a rolling window of recent text per session; older events stay on disk. Use a fresh profile if history exceeds local or model limits. There is no automatic pruning.
 
 ## Verify
 
@@ -56,9 +74,15 @@ cargo test --locked --all-targets
 cargo build --locked --release
 uv run --no-project --with pyte==0.8.2 python tests/journey.py target/release/smiddy
 uv run --no-project --with pyte==0.8.2 python tests/inspector.py target/release/smiddy
+uv run --no-project --with pyte==0.8.2 python tests/workspace.py target/release/smiddy
 uv run --no-project --with pyte==0.8.2 python tests/batching.py target/release/smiddy
 uv run --no-project --with pyte==0.8.2 --with psutil==7.2.2 python tests/baseline.py target/release/smiddy
 ```
+
+Run `uv run --no-project --with pyte==0.8.2 --with psutil==7.2.2 python tests/capacity.py target/release/smiddy --short` for an exploratory sweep.
+Omit `--short` for three five-minute trials per point (hours). This crosses 0/100/1,000 dormant sessions and 658 KB/4.2 MB/24.7 MB synthetic transcript projections with doubling active HTTPS streams and a stalled second terminal.
+The driver narrows a failing interval up to 64 streams (short: 4). Pass checks PTY p95 echo ≤32 ms, p99 ≤75 ms, switch and inspect ≤100 ms, and provider marker to visible ≤50 ms. First trace fetch is also checked separately; later opens restore selection.
+JSON lines include raw ms samples, checkpoint observations and daemon/client/slow client CPU seconds and RSS bytes. Driver or memory guard failure stops the sweep. Do not infer a reference capacity from a short run.
 
 The batching benchmark measures Ctrl+O to the first turn page in the running client.
 It repacks one recording with Python SQLite FULL WAL, identical indexes, final text and one transaction per row. Null interval is a final-only control; zero means per fragment. Grouping waits are modeled, not measured display times. Writer CPU includes Python; DB plus WAL is sampled before checkpoint.
