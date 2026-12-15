@@ -33,11 +33,13 @@ pub fn page(db: &Store, cursor: Cursor) -> Result<Value> {
     };
     let filter = match cursor.level {
         Level::Turn => "AND kind='admitted' AND turn=attempt",
-        Level::Attempt => "AND kind='admitted'",
+        Level::Attempt => {
+            "AND (kind='admitted' OR (step>1 AND kind='intent' AND NOT EXISTS (SELECT 1 FROM events a WHERE a.attempt=events.attempt AND a.kind='admitted' AND a.step=events.step)))"
+        }
         Level::Event => "",
     };
     let sql = format!("SELECT seq,version,turn,step,attempt,wall_us,offset_us,kind,
-        CASE WHEN kind='complete' THEN json_object('text_bytes',length(cast(json_extract(body,'$.text') as blob)),'source','stream.frame') ELSE body END
+        CASE WHEN kind='plan' THEN json_object('tool_calls',json_extract(body,'$.tool_calls'),'source','stream.frame') WHEN kind='complete' THEN json_object('text_bytes',length(cast(json_extract(body,'$.text') as blob)),'source','stream.frame') ELSE body END
         FROM events WHERE session=? AND seq {cmp} ? {filter} ORDER BY seq {order} LIMIT 1");
     let mut stmt = db.0.prepare(&sql)?;
     let mut rows = stmt.query([cursor.session, cursor.seq])?;

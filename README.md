@@ -57,11 +57,28 @@ Set `SMIDDY_INSPECT=0` for both client and daemon to disable inspection and repl
 4. Type while connecting. Enter sends when connected. Backspace edits; Ctrl+C shelves a draft, Ctrl+U swaps it back. With no draft Ctrl+C cancels the current attempt locally, not necessarily provider billing. PgUp/PgDn scroll recent output; End follows the tail. Ctrl+Q detaches, discarding local drafts.
 5. Reopen with the same executable and profile. To change versions or refresh credentials, detach clients and run `target/release/smiddy stop` with that profile. It requests a drain, not a forced shutdown. Wait for the socket to disappear before starting again.
 
+## Read the loop and run its test
+
+Run the offline exercise below from the repository. It builds and tests a tiny disposable Rust project through the real daemon, checks the exact follow-up history, then exercises malformed streams and crash recovery.
+
+```sh
+cargo build --locked
+uv run --no-project --with pyte==0.8.2 python tests/tools.py target/debug/smiddy
+```
+
+Tools are **off by default**. Only in a trusted profile, add `"tools":true` to `config.json` alongside the existing settings. This authorizes model-directed shell commands without prompts, including writes, network access and reading files outside the project. Tool output goes to the provider and the private log. Any process with socket access has this authority. Workspaces are shared, not isolated. Set tools false to stop future dispatch; it doesn't undo effects or stop an active command.
+
+Edit `prompts/tools/read.md` and `prompts/tools/bash.md` in the profile. Descriptions, system prompt, model and environment name selections are pinned at admission. Bash inherits PATH, HOME, TMPDIR and LANG when set; optional `shell_env` maps canonical absolute workspace paths to lists of extra variable names from the daemon environment. Never add secrets. A daemon restart can change values. Signing agents are not forwarded by default.
+
+Read uses a one-based line offset and optional line limit. Each result includes up to 2,000 lines or 50,000 output bytes (Bash keeps the combined stdout/stderr tail). Bash has a 120-second timeout. Each response can request up to 16 serial calls with 32 KiB of arguments each. A model can request further steps, each potentially billable. Ctrl+C with an empty draft interrupts the turn, not Esc.
+
+A committed plan can resume at the next unstarted call. An intent without a result, including during cancellation, pauses the session permanently. Inspect the trace and check files, processes and external state before starting another session. An orphan may still be running; never kill based on recorded PID alone. This is not an exactly-once execution guarantee. Offline replay currently rejects tool attempts. Back up the stopped profile before upgrading. To roll back, use the old binary with a separate compatible profile; keep newer logs for inspection.
+
 ## Boundaries
 
-The daemon runs one serial loop per active session and serializes SQLite writes on one runtime thread. It records admission before dispatch intent, intent before HTTP, and timed frame groups before display. A durable admission without intent can start after restart. An intent without settlement becomes interrupted: Ctrl+R retries the latest interrupted attempt with the original inputs and **may cost again**. Never assume an uncertain submission failed; check the transcript before sending again. Only complete pairs enter history. A storage fault stops dispatch; fix storage and restart to recover. Keep the whole profile private, including WAL files. Back up the directory with the daemon stopped. No power-loss guarantee.
+The daemon runs one serial loop per active session and serializes SQLite writes on one runtime thread. It records admission before dispatch intent, intent before HTTP, and timed frame groups before display. A durable admission without intent can start after restart. An intent without settlement becomes interrupted: Ctrl+R retries the latest interrupted attempt with the original inputs and **may cost again**. Never assume an uncertain submission failed; check the transcript before sending again. Only completed turns enter subsequent turns’ history. A storage fault stops dispatch; fix storage and restart to recover. Keep the whole profile private, including WAL files. Back up the directory with the daemon stopped. No power-loss guarantee.
 
-The OpenRouter route uses streaming Chat Completions, not tools. The local exercise uses the same decoder, a separate loopback-only certificate and a dummy credential. Offline tests do not certify live access. Transport errors and headers stay out of the log; known key matches are rejected or marked omitted. Arbitrary text can still contain secrets. Trust the profile, its ancestors and processes running as your user. This is not a sandbox.
+The OpenRouter route uses streaming Chat Completions with optional native tools. The local exercise uses the same decoder, a separate loopback-only certificate and a dummy credential. Offline tests do not certify live access. Transport errors and headers stay out of the log; known key matches are rejected or marked omitted. Arbitrary text can still contain secrets. Trust the profile, its ancestors and processes running as your user. This is not a sandbox.
 
 Limits: 32 KiB draft and system prompt each, 512 KiB per answer or reasoning stream, 8 MB response, 5 minutes per request. Up to 10,000 sessions. The client reads all conversation projections on attach and keeps a rolling window of recent text per session; older events stay on disk. Use a fresh profile if history exceeds local or model limits. There is no automatic pruning.
 

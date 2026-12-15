@@ -39,6 +39,32 @@ fn refuses_conflicting_finish_and_content_after_finish() {
     }
 }
 #[test]
+fn rejects_invalid_plans_before_dispatch() {
+    for (name, args) in [
+        ("read", r#"{"path":"x","limit":null}"#),
+        ("read", r#"{"path":"x","offset":0}"#),
+        ("bash", r#"{"command":"a","command":"b"}"#),
+        ("write", "{}"),
+        ("bash", r#"{"command":" "}"#),
+    ] {
+        assert!(Action::parse(name, args).is_err());
+    }
+    let mut stream = Stream::default();
+    let data = json!({"choices":[{"index":0,"delta":{"tool_calls":[{"id":"test","index":0,"function":{"name":"bash","arguments":"{\"command\":\"echo ok\"}"}}]},"finish_reason":"tool_calls"}]});
+    assert!(
+        !stream
+            .event(&data.to_string(), 1, "fixture-credential", &mut |_| Ok(()))
+            .unwrap()
+    );
+    assert!(
+        stream
+            .event("[DONE]", 2, "fixture-credential", &mut |_| Ok(()))
+            .unwrap()
+    );
+    assert!(stream.settle(false).is_err());
+}
+
+#[test]
 fn split_key_in_reasoning_is_not_published() {
     let (result, frames) = parse(&[
         r#"{"choices":[{"index":0,"delta":{"reasoning":"fixture-"}}]}"#,

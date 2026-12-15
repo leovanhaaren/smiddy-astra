@@ -64,6 +64,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             self.wfile.write(b': connected\n\n')
             lab.data = clock()
+            if hasattr(lab, 'respond'):
+                return lab.respond(req, send)
             if mode.startswith('capacity:') and hasattr(lab, 'produce'):
                 lab.produce(mode, send)
             elif mode == 'secret':

@@ -251,7 +251,7 @@ impl Chat {
                 h.text.push_str(&format!("\nYou  {text}\n\nSmiddy  "))
             }
             "stream.frame" => h.text.push_str(&text),
-            "failed" => h.text.push_str(&format!("\n{text}\n")),
+            "failed" | "unknown" => h.text.push_str(&format!("\n{text}\n")),
             "interrupted" | "cancelled" => h.text.push_str(&format!("\n[{}]\n", self.kind)),
             "complete" => h.text.push('\n'),
             _ => (),
@@ -308,6 +308,10 @@ impl Chat {
         } else {
             match self.kind.as_str() {
                 "intent" | "stream.frame" | "admitted" => "Replying",
+                "plan" | "tool.intent" | "tool.spawn" | "tool.output" | "tool.result" => {
+                    "Running tools"
+                }
+                "unknown" => "Tool outcome unknown",
                 "interrupted" => "Interrupted - Ctrl+R retry (may cost again)",
                 _ => "Ready",
             }

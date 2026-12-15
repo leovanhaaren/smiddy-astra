@@ -1,5 +1,11 @@
 # Changes
 
+## S4 - Read the loop and run its test
+
+- Opt in to serial read and Bash calls with editable descriptions. Inspect arguments, results and model steps with Ctrl+O.
+- Reuse committed results on recovery. Stop on unknown tool outcomes instead of repeating commands.
+- Back up first: previous builds refuse tool events. Keep tools off for untrusted projects.
+
 ## S3 - Switch while typing
 
 - Ctrl+P opens Workspace. Run sessions concurrently, keep separate drafts and return to the same trace selection.

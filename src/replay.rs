@@ -35,7 +35,7 @@ pub fn run(home: &Path) -> Result<()> {
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )?);
     let snapshot = source.0.unchecked_transaction()?;
-    ensure!(!snapshot.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted')")?.exists([])?);
+    ensure!(!snapshot.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted','unknown','plan','tool.intent','tool.spawn','tool.output','tool.result')")?.exists([])?);
     let (turn,id):(String,String)=snapshot.query_row(
         "SELECT turn,attempt FROM events WHERE kind='admitted' AND (?1 IS NULL OR seq=?1) ORDER BY seq DESC LIMIT 1",
         [seq],|r|Ok((r.get(0)?,r.get(1)?))

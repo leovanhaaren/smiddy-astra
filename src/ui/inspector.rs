@@ -158,9 +158,10 @@ impl Inspector {
         } else {
             &row["body"]
         };
+        let step = format!("Step {} / Attempt", row["step"]);
         let stage = match self.level {
             Level::Turn => "Turn",
-            Level::Attempt => "Step 1 / Attempt",
+            Level::Attempt => &step,
             Level::Event if piece => "Chunk",
             Level::Event => "Event",
         };

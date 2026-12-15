@@ -36,11 +36,19 @@ fn input(path: &str, limit: u64) -> Result<String> {
     Ok(s)
 }
 fn defaults() -> Result<()> {
-    fs::create_dir_all("prompts")?;
+    fs::create_dir_all("prompts/tools")?;
     for (path, text) in [
         (
             "config.json",
             r#"{"model":"xiaomi/mimo-v2.6-flash","max_tokens":4096,"enabled":false}"#,
+        ),
+        (
+            "prompts/tools/read.md",
+            "Read a regular file. Optional offset (one-based line) and limit. At most 2000 lines or 50000 bytes.\n",
+        ),
+        (
+            "prompts/tools/bash.md",
+            "Run a Bash command in the workspace. Returns merged output tail, exit and timeout. 120 seconds.\n",
         ),
         ("prompts/system.md", "You are a helpful coding assistant.\n"),
     ] {
@@ -56,7 +64,22 @@ fn status(s: &str) -> Value {
     json!({"status":s})
 }
 fn active(kind: &str) -> bool {
-    matches!(kind, "admitted" | "intent" | "stream.frame")
+    matches!(
+        kind,
+        "admitted" | "intent" | "stream.frame" | "plan" | "tool.result"
+    ) || uncertain(kind)
+}
+fn uncertain(kind: &str) -> bool {
+    matches!(kind, "tool.intent" | "tool.spawn" | "tool.output")
+}
+fn unknown() -> Value {
+    json!({"text":"Tool outcome unknown. Check workspace and processes. Start a new session."})
+}
+fn descriptions() -> Result<tools::Descriptions> {
+    let read = input("prompts/tools/read.md", 8192)?;
+    let bash = input("prompts/tools/bash.md", 8192)?;
+    ensure!(!read.trim().is_empty() && !bash.trim().is_empty());
+    Ok(tools::Descriptions { read, bash })
 }
 impl State {
     fn fault(&mut self) -> Value {
@@ -93,62 +116,20 @@ impl State {
     }
     fn start(&mut self, shared: Shared, turn: String, a: Admission) -> Result<()> {
         let start = Instant::now();
-        let id = a.id.clone();
         let session = a.session;
         let r = self.db.revision(&a.revision)?;
-        let Some(request) = self.db.request(&a, &r)? else {
-            return self.event(
-                session,
-                &turn,
-                &id,
-                "failed",
-                start,
-                json!({"text":"History full. Use a fresh profile."}),
-            );
-        };
-        let bytes = serde_json::to_string(&request)?;
-        if r.route != self.route.name
-            || !self.route.safe(&bytes)
-            || !matches!(input("config.json",4096).ok().and_then(|s|serde_json::from_str::<store::Config>(&s).ok()),Some(c) if c.enabled)
-        {
-            return self.event(
-                session,
-                &turn,
-                &id,
-                "failed",
-                start,
-                json!({"text":"Check route, configuration and credentials."}),
-            );
-        }
-        let intent = json!({"adapter":"chat/1","cutoff":a.cutoff,"history":"complete-by-seq","revision":a.revision,"sha256":hash(bytes.as_bytes())});
-        let route = self.route.clone();
-        self.event(session, &turn, &id, "intent", start, intent)?;
         let handle = task::spawn_local(async move {
-            let result = route
-                .run(request, start, |frame| {
-                    let mut s = shared.borrow_mut();
-                    if s.event(session, &turn, &id, "stream.frame", start, frame)
-                        .is_err()
-                    {
-                        s.fault();
-                        bail!("storage")
-                    };
-                    Ok(())
-                })
-                .await;
+            let runner = Runner {
+                shared: shared.clone(),
+                turn,
+                a,
+                r,
+                start,
+            };
+            let result = runner.run().await;
             let mut s = shared.borrow_mut();
             s.jobs.remove(&session);
-            if s.fault {
-                return;
-            }
-            let (kind, body) = match result {
-                Ok(text) => ("complete", json!({"text":text})),
-                Err(_) => (
-                    "failed",
-                    json!({"text":"Request failed or incomplete. Check access and stream."}),
-                ),
-            };
-            if s.event(session, &turn, &id, kind, start, body).is_err() {
+            if result.is_err() {
                 s.fault();
             }
         });
@@ -228,9 +209,15 @@ impl State {
             if target != last || !active(&kind) {
                 return Ok(status("not running"));
             }
-            let (handle, start) = self.jobs.remove(&session).unwrap();
+            let (handle, start) = &self.jobs[&session];
+            let start = *start;
+            if uncertain(&kind) {
+                self.event(session, &turn, &target, "unknown", start, unknown())?;
+            } else {
+                self.event(session, &turn, &target, "cancelled", start, json!({}))?;
+            }
             handle.abort();
-            self.event(session, &turn, &target, "cancelled", start, json!({}))?;
+            self.jobs.remove(&session);
             return Ok(status("cancelled"));
         }
         let digest = hash(&serde_json::to_vec(&cmd)?);
@@ -253,6 +240,9 @@ impl State {
             } else {
                 "conflict"
             }));
+        }
+        if kind == "unknown" {
+            return Ok(status("Unresolved tool. Start a new session."));
         }
         if self.draining || active(&kind) {
             return Ok(status("busy"));
@@ -284,6 +274,30 @@ impl State {
             let Ok(system) = input("prompts/system.md", 32768) else {
                 return Ok(status("check system prompt"));
             };
+            let descriptions = if config.tools {
+                let Ok(desc) = descriptions() else {
+                    return Ok(status("Check tool descriptions"));
+                };
+                if config.shell_env.values().flatten().any(|k| {
+                    k.is_empty()
+                        || k == "OPENROUTER_API_KEY"
+                        || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }) {
+                    return Ok(status("Check shell_env names"));
+                }
+                Some(desc)
+            } else {
+                None
+            };
+            let Ok(path) = Path::new(&workspace).canonicalize() else {
+                return Ok(status("Invalid workspace"));
+            };
+            if !path.is_dir() || !Path::new(&workspace).is_absolute() {
+                return Ok(status("Invalid workspace"));
+            }
+            let Some(workspace) = path.to_str().map(String::from) else {
+                return Ok(status("Invalid workspace"));
+            };
             if text.trim().is_empty()
                 || text.len() > 32768
                 || workspace.len() > 4096
@@ -300,6 +314,7 @@ impl State {
                 workspace,
                 seq,
                 Revision {
+                    descriptions,
                     config,
                     system,
                     route: self.route.name.clone(),
@@ -307,7 +322,10 @@ impl State {
             )
         };
         let rev = serde_json::to_string(&r)?;
-        if r.route != self.route.name
+        if r.descriptions
+            .as_ref()
+            .is_some_and(|d| !self.route.safe(&d.read) || !self.route.safe(&d.bash))
+            || r.route != self.route.name
             || ![&rev, &text, &workspace, &r.system, &r.config.model]
                 .into_iter()
                 .all(|s| self.route.safe(s))
@@ -329,6 +347,8 @@ impl State {
         Ok(status("accepted"))
     }
 }
+mod runner;
+use runner::Runner;
 async fn serve(mut socket: UnixStream, state: Shared) -> Result<()> {
     ensure!(socket.peer_cred()?.uid() == uid());
     let hello = json!({"protocol":1,"build":build(),"pid":std::process::id()});
@@ -386,7 +406,9 @@ async fn listen() -> Result<()> {
     for (session, _) in sessions {
         let mut s = shared.borrow_mut();
         let (.., kind, turn, id) = s.db.last(session)?;
-        if kind == "admitted" {
+        if uncertain(&kind) {
+            s.db.append(session, &turn, &id, "unknown", 0, unknown())?;
+        } else if matches!(kind.as_str(), "admitted" | "plan" | "tool.result") {
             let a = s.db.admission(&id)?.unwrap();
             s.start(shared.clone(), turn, a)?
         } else if active(&kind) {
