@@ -71,7 +71,7 @@ impl Store {
  CREATE INDEX IF NOT EXISTS timeline ON events(session,seq);
  CREATE UNIQUE INDEX IF NOT EXISTS admission ON events(attempt) WHERE kind='admitted';
  CREATE UNIQUE INDEX IF NOT EXISTS terminal ON events(attempt) WHERE kind IN ('complete','cancelled','failed','interrupted');")?;
-        ensure!(!db.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted','plan','tool.intent','tool.spawn','tool.output','tool.result','unknown','claude.intent','claude.frame','claude.event','claude.use','claude.output','claude.result')")?.exists([])?);
+        ensure!(!db.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted','plan','tool.intent','tool.spawn','tool.output','tool.result','unknown','claude.intent','claude.frame','claude.event','claude.use','claude.output','claude.result','observer.annotation','observer.gap')")?.exists([])?);
         Ok(Self(db))
     }
     pub fn sessions(&self) -> Result<Vec<(i64, i64)>> {
@@ -101,7 +101,7 @@ impl Store {
         Ok(self
             .0
             .query_row(
-                "SELECT seq,kind,turn,attempt FROM events WHERE session=? ORDER BY seq DESC LIMIT 1",
+                "SELECT seq,kind,turn,attempt FROM events WHERE session=? AND kind NOT IN ('observer.annotation','observer.gap') ORDER BY seq DESC LIMIT 1",
                 [session],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
@@ -140,7 +140,7 @@ impl Store {
             // S1/S2 read one global history. Make them reject profiles with multiple conversations.
             "INSERT INTO events(version,session,turn,attempt,wall_us,offset_us,kind,body,step)
              VALUES(CASE ?1 WHEN 1 THEN 1 ELSE 2 END,?1,?2,?3,?4,?5,?6,?7,
-             coalesce((SELECT step+(kind='tool.result' AND ?6='intent') FROM events WHERE turn=?2 ORDER BY seq DESC LIMIT 1),1))",
+             coalesce((SELECT step+(kind='tool.result' AND ?6='intent') FROM events WHERE turn=?2 AND kind NOT IN ('observer.annotation','observer.gap') ORDER BY seq DESC LIMIT 1),1))",
             params![session,turn, id, wall, us, kind, body.to_string()],
         )?;
         Ok(())

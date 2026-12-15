@@ -25,6 +25,9 @@ fn build() -> &'static str {
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
     Create,
+    Observer {
+        mode: String,
+    },
     Seen {
         session: i64,
         seq: i64,
@@ -115,6 +118,12 @@ fn run() -> Result<()> {
             daemon::run()
         }
         Some("replay") if trace::enabled() => replay::run(&home),
+        Some("observer") if env::args().len() == 3 => {
+            let mode = env::args().nth(2).unwrap();
+            let reply = ui::send(&home, &Command::Observer { mode }, false)?;
+            ensure!(reply["status"] == "ok");
+            Ok(())
+        }
         Some("stop") => {
             ensure!(ui::send(&home, &Command::Stop, false)?["status"] == "stopping");
             Ok(())
@@ -126,6 +135,9 @@ fn run() -> Result<()> {
 fn main() {
     if run().is_err() {
         match env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
+            Some("observer") => eprintln!(
+                "smiddy observer builtin|/absolute/executable|off: check daemon, pending events and handshake"
+            ),
             Some("trace") => eprintln!(
                 "smiddy trace TERMINAL_SEQ: use a closed attempt's final event number in an inspectable profile"
             ),

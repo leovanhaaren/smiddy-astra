@@ -30,3 +30,4 @@ jobs:
           "$RUNNER_TEMP/pty/bin/python" tests/explabs.py target/release/smiddy
           "$RUNNER_TEMP/pty/bin/python" tests/opencode_go.py target/release/smiddy
           "$RUNNER_TEMP/pty/bin/python" tests/claude.py target/release/smiddy
+          "$RUNNER_TEMP/pty/bin/python" tests/observer.py target/release/smiddy

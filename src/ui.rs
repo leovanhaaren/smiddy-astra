@@ -248,6 +248,12 @@ impl Chat {
         if let Some(view) = &mut self.inspector {
             view.changed()
         }
+        if row[2]
+            .as_str()
+            .is_some_and(|kind| kind.starts_with("observer."))
+        {
+            return;
+        }
         if row[2] == "complete" {
             self.complete = row[0].as_i64().unwrap();
             self.history.answer = Some((self.history.text.len(), self.complete));

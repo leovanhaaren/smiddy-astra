@@ -142,6 +142,27 @@ For your own trusted workspace, add `"mutations":true` alongside `"tools":true`.
 - Use ordinary single-link UTF-8 files up to 1 MiB. Replacement requires directory permissions and can replace a read-only file. It preserves rwx bits, not ownership, ACLs or extended attributes. Special modes are rejected. Creation uses 0600 and requires hard-link support. Changes serialize across sessions; staging and atomic publication use the same directory. Check Inspector for intended and observed hashes.
 - Avoid concurrent external writers, including Bash. A final check cannot exclude every race with rename. After an unknown outcome, inspect the target, diff and any leftover `.smiddy-*` staging file before proceeding. A crash during creation may leave both names linked to the same file. Never infer authorship from matching bytes.
 
+## Annotate test exits
+
+Try the offline journey with `uv run --no-project --with pyte==0.8.2 python tests/observer.py target/release/smiddy` after a release build (requires `/usr/bin/python3`). A scripted provider uses Smiddy's write and Bash tools to make and test an observer in a disposable profile. It isn't a live model trial.
+
+With a running daemon and native tools enabled, run `smiddy observer builtin` in another terminal using the same profile.
+Ask for a test via Bash. In Ctrl+O, press End and step back with Up to find `observer.annotation`. Enter shows the source result number, observer and outcome.
+This is a test-session convention: **every** native Bash command with a normal exit counts, even a setup command. Zero means pass; nonzero means fail. No signals, timeouts, output, arguments or Claude events are delivered.
+
+Use `smiddy observer /absolute/path/to/executable` to explicitly enable or reload a trusted replacement. One slot per daemon, shared across sessions, off on every restart. The explicit command starts the child on demand to check its handshake. The executable runs in the profile directory with only PATH=/usr/bin:/bin provided; stderr is discarded. This is unrestricted same-user code, not a sandbox. Review it before enabling. No file discovery or automatic reload. A failed handshake keeps the previous generation. Switch at an empty queue; if busy, try again after pending replies. Use `smiddy observer off` to disable. Older builds reject logs with observer records; back up the stopped profile first and restore that backup to downgrade.
+
+Version 1 uses newline-terminated JSON, one flushed reply per line, 1,024 bytes including newline, one second per exchange. Example (daemon sends first and third lines):
+
+```jsonl
+{"version":1,"kinds":["bash.exit"],"line_bytes":1024,"deadline_ms":1000,"queue":8}
+{"version":1,"subscribe":["bash.exit"]}
+{"kind":"bash.exit","session":2,"seq":37,"exit":1}
+{"session":2,"seq":37,"outcome":"fail"}
+```
+
+Only this subscription and matching pass/fail replies are accepted. The daemon supplies the namespace (`builtin.test` or `external.test`). Delivery is best effort after commit, never retried. Invalid replies, unsolicited output, disconnects, stalls or more than eight outstanding exits disconnect the observer; look for `observer.gap` linked to affected results or the last exit for idle failures. Enable again explicitly. Notes can arrive after completion. They do not enter chat history, model requests, replay or subscriptions.
+
 ## Boundaries
 
 The daemon runs one serial loop per active session and serializes SQLite writes on one runtime thread. It records admission before dispatch intent, intent before HTTP, and timed frame groups before display. A durable admission without intent can start after restart. An intent without settlement becomes interrupted: Ctrl+R retries the latest interrupted attempt with the original inputs and **may cost again**. Never assume an uncertain submission failed; check the transcript before sending again. Only completed turns enter subsequent turns’ history. A storage fault stops dispatch; fix storage and restart to recover. Keep the whole profile private, including WAL files. Back up the directory with the daemon stopped. No power-loss guarantee.

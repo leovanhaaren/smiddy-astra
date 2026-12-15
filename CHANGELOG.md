@@ -1,5 +1,9 @@
 # Changes
 
+## S10 - Inspect test outcomes
+
+- Enable a built-in or external observer for this daemon. Inspect pass/fail annotations linked to Bash exits without adding messages to model history.
+
 ## S9 - Continue Claude Code
 
 - Opt in to native Claude Code sessions with explicit resume after restart. Inspect observed tool actions without dispatching them again. Offline fixture only; live permissions and billing remain unverified.

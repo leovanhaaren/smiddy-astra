@@ -185,6 +185,14 @@ impl Runner {
             "tool.result",
             json!({"role":"tool","tool_call_id":call["id"],"content":content}),
         )?;
+        if name == "bash"
+            && value["timeout"] == false
+            && let Some(exit) = value["exit"].as_i64()
+        {
+            self.shared
+                .borrow_mut()
+                .observe(self.a.session, self.start, exit)?;
+        }
         Ok(true)
     }
 }

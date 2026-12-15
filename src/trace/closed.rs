@@ -19,7 +19,7 @@ pub fn run(home: &std::path::Path) -> Result<()> {
     let mut stmt=snapshot.prepare(
         "SELECT seq, step, kind, offset_us, CASE WHEN kind IN ('intent','failed','tool.result','tool.intent','unknown','interrupted','cancelled')
          THEN substr(body,1,113) END FROM events INDEXED BY trace
-         WHERE attempt=? AND seq<=? ORDER BY seq DESC LIMIT 33")?;
+         WHERE attempt=? AND seq<=? AND kind NOT IN ('observer.annotation','observer.gap') ORDER BY seq DESC LIMIT 33")?;
     let mut rows = stmt.query(params![attempt, cutoff])?;
     let mut events = vec![];
     let mut truncated = false;
