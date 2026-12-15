@@ -1,5 +1,9 @@
 # Changes
 
+## S9 - Continue Claude Code
+
+- Opt in to native Claude Code sessions with explicit resume after restart. Inspect observed tool actions without dispatching them again. Offline fixture only; live permissions and billing remain unverified.
+
 ## S8 - Select OpenCode Go
 
 - Try MiMo-V2.6-Flash with a stable conversation ID. A 403 stops the turn and suggests checking access. Live access remains unverified.

@@ -18,6 +18,7 @@ pub enum Provider {
     Explabs,
     #[serde(rename = "opencode-go")]
     OpenCodeGo,
+    Claude,
 }
 
 impl Provider {
@@ -28,6 +29,7 @@ impl Provider {
         match self {
             Self::OpenRouter | Self::OpenCodeGo => "reasoning",
             Self::Explabs => "reasoning_content",
+            Self::Claude => unreachable!(),
         }
     }
 }
@@ -103,6 +105,15 @@ pub struct Route {
 impl Route {
     pub fn load(provider: Provider) -> Result<Self> {
         let (name, host, path, variable) = match provider {
+            Provider::Claude => {
+                return Ok(Self {
+                    provider,
+                    name: "claude/1".into(),
+                    key: String::new(),
+                    url: String::new(),
+                    client: reqwest::Client::builder().no_proxy().build()?,
+                });
+            }
             Provider::OpenRouter => (
                 "openrouter/v1",
                 "openrouter.ai",
@@ -137,6 +148,7 @@ impl Route {
             (
                 match provider {
                     Provider::OpenRouter => format!("loopback:{port}:{}", hash(&pem)),
+                    Provider::Claude => unreachable!(),
                     Provider::Explabs | Provider::OpenCodeGo => {
                         format!("loopback:{name}:{port}:{}", hash(&pem))
                     }
@@ -145,6 +157,7 @@ impl Route {
                     Provider::OpenRouter => "fixture-credential",
                     Provider::Explabs => "fixture-explabs",
                     Provider::OpenCodeGo => "fixture-go",
+                    Provider::Claude => unreachable!(),
                 }
                 .into(),
                 format!("https://127.0.0.1:{port}{path}"),
@@ -165,7 +178,8 @@ impl Route {
         })
     }
     pub fn safe(&self, text: &str) -> bool {
-        (8..=512).contains(&self.key.len()) && !text.contains(&self.key)
+        self.provider == Provider::Claude
+            || (8..=512).contains(&self.key.len()) && !text.contains(&self.key)
     }
     pub async fn run(
         &self,

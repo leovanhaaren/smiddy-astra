@@ -78,7 +78,7 @@ fn active(kind: &str) -> bool {
     ) || uncertain(kind)
 }
 fn uncertain(kind: &str) -> bool {
-    matches!(kind, "tool.intent" | "tool.spawn" | "tool.output")
+    kind.starts_with("claude.") || matches!(kind, "tool.intent" | "tool.spawn" | "tool.output")
 }
 fn unknown() -> Value {
     json!({"text":"Tool outcome unknown. Check workspace and processes. Start a new session."})
@@ -305,6 +305,16 @@ impl State {
             let Ok(system) = input("prompts/system.md", 32768) else {
                 return Ok(status("check system prompt"));
             };
+            let external = config.provider == provider::Provider::Claude;
+            if external != config.claude.is_some()
+                || (external
+                    && (config.tools
+                        || config.mutations
+                        || !config.shell_env.is_empty()
+                        || config.model != "haiku"))
+            {
+                return Ok(status("Check Claude policy and model"));
+            }
             let descriptions = if config.tools {
                 let Ok(desc) = descriptions(config.mutations) else {
                     return Ok(status("Check tool descriptions"));
@@ -329,12 +339,25 @@ impl State {
             let Some(workspace) = path.to_str().map(String::from) else {
                 return Ok(status("Invalid workspace"));
             };
+            if let Some(policy) = &config.claude {
+                if !policy.trusted(&workspace) {
+                    return Ok(status("Check Claude trust and billing"));
+                }
+                if seq > 0 {
+                    let old = self.db.admission(&last)?.unwrap();
+                    if old.workspace != workspace
+                        || self.db.revision(&old.revision)?.config.claude.as_ref() != Some(policy)
+                    {
+                        return Ok(status("Claude context changed"));
+                    }
+                }
+            }
             if text.trim().is_empty()
                 || text.len() > 32768
                 || workspace.len() > 4096
                 || !Path::new(&workspace).is_absolute()
                 || config.model.is_empty()
-                || (!config.provider.is_default() && config.model != "mimo-v2.6-flash")
+                || (!external && !config.provider.is_default() && config.model != "mimo-v2.6-flash")
                 || config.max_tokens == 0
                 || config.max_tokens > 65536
             {
@@ -348,7 +371,7 @@ impl State {
                 Revision {
                     descriptions,
                     config,
-                    system,
+                    system: if external { String::new() } else { system },
                     route: self.route.name.clone(),
                 },
             )
@@ -448,7 +471,11 @@ async fn listen() -> Result<()> {
             s.db.append(session, &turn, &id, "unknown", 0, unknown())?;
         } else if matches!(kind.as_str(), "admitted" | "plan" | "tool.result") {
             let a = s.db.admission(&id)?.unwrap();
-            s.start(shared.clone(), turn, a)?
+            if s.db.revision(&a.revision)?.config.provider == provider::Provider::Claude {
+                s.db.append(session, &turn, &id, "cancelled", 0, json!({}))?;
+            } else {
+                s.start(shared.clone(), turn, a)?
+            }
         } else if active(&kind) {
             s.db.append(
                 session,
