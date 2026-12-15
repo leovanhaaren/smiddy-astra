@@ -82,6 +82,31 @@ class Diagnosis(unittest.TestCase):
             assert marker.read_text() == 'x' and len(l.requests) == 4
             assert not (l.home / 'agent.sock').exists()
 
+    def test_between_requests(self):
+        with lab() as l:
+            configure(l)
+            t = start(l)
+
+            def respond(req, send):
+                # Stop the loop after the already-authorized Bash result, before request 2.
+                plan(send, call(0, 'bash', command="printf '{}' >config.json"))
+
+            l.respond = respond
+            t.key('Disable after the call.\r')
+            until(lambda: l.requests and l.last() == 'failed')
+            t.close()
+            l.stop()
+            seq, = l.query("SELECT seq FROM events WHERE kind='tool.result'")[0]
+            assert len(l.requests) == 1
+            r = replay(l, 10, 1)
+            assert r['terminal'] == 'failed' and r['failure_request'] is None
+            assert r['failure_after_event'] == seq and r['simulated_results'] == 1
+            with contextlib.closing(sqlite3.connect(l.db)) as db, db:
+                db.execute("DELETE FROM events WHERE seq>?", (seq,))
+            r = replay(l, 10, 1)
+            assert r['terminal'] == 'interrupted' and r['failure_request'] is None
+            assert r['failure_after_event'] == seq
+
     def test_cancel_header(self):
         with lab() as l:
             configure(l)

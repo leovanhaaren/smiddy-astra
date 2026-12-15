@@ -66,6 +66,8 @@ pub fn run(home: &Path) -> Result<()> {
     let mut results = 0;
     let mut executing = None;
     let mut planned = false;
+    let mut open_request = None;
+    let mut settled_at = None;
     let mut terminal = None;
     let start = Instant::now();
     let mut events = events.into_iter().peekable();
@@ -85,6 +87,7 @@ pub fn run(home: &Path) -> Result<()> {
                 }
                 ensure!(body == expected);
                 digests.push(digest);
+                open_request = Some(digests.len());
                 append(&kind, us, body)?;
                 let mut pieces = vec![];
                 while let Some((_, _, frame, _)) = events.next_if(|(_, k, ..)| k == "stream.frame")
@@ -96,7 +99,7 @@ pub fn run(home: &Path) -> Result<()> {
                 let reply = Stream::default().simulate(pieces, start, offered, speed, |frame| {
                     append("stream.frame", start.elapsed().as_micros() as u64, frame)
                 })?;
-                let Some((_, kind, body, us)) = events.next() else {
+                let Some((settlement_seq, kind, body, us)) = events.next() else {
                     break;
                 };
                 ensure!(us <= 360_000_000);
@@ -106,6 +109,8 @@ pub fn run(home: &Path) -> Result<()> {
                         ensure!(body == plan);
                         request["messages"].as_array_mut().unwrap().push(plan);
                         planned = true;
+                        open_request = None;
+                        settled_at = Some(settlement_seq);
                     }
                     ("complete", Some(Reply::Answer(answer))) => {
                         ensure!(body == json!({"text":answer}));
@@ -142,6 +147,7 @@ pub fn run(home: &Path) -> Result<()> {
                     .push(body.clone());
                 results += 1;
                 through = seq;
+                settled_at = Some(seq);
             }
             "failed" | "cancelled" | "interrupted" if executing.is_none() => {
                 terminal = Some(kind.clone())
@@ -170,7 +176,14 @@ pub fn run(home: &Path) -> Result<()> {
     if revision.config.tools {
         report["requests"] = json!(digests);
         report["simulated_results"] = json!(results);
-        report["failure_request"] = json!((state != "complete").then_some(digests.len()));
+        if state != "complete" && open_request.is_none() {
+            report["failure_after_event"] = json!(settled_at);
+        }
+        report["failure_request"] = if state == "complete" {
+            Value::Null
+        } else {
+            json!(open_request)
+        };
     }
     println!("{report}");
     Ok(())

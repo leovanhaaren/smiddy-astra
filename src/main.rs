@@ -124,7 +124,15 @@ fn run() -> Result<()> {
 }
 fn main() {
     if run().is_err() {
-        eprintln!("smiddy: check profile permissions, configuration and daemon state");
+        match env::args_os().nth(1).as_deref().and_then(|s| s.to_str()) {
+            Some("trace") => eprintln!(
+                "smiddy trace TERMINAL_SEQ: use a closed attempt's final event number in an inspectable profile"
+            ),
+            Some("replay") => eprintln!(
+                "smiddy replay [1|10] [ADMISSION_SEQ]: check admission number, inspection settings and replayable history"
+            ),
+            _ => eprintln!("smiddy: check profile permissions, configuration and daemon state"),
+        }
         std::process::exit(1)
     }
 }
