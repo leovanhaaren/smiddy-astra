@@ -1,5 +1,9 @@
 # Changes
 
+## S11 - Run the version just built
+
+- Schedule a compatible daemon handoff from Bash, reconnect and continue explicitly from a private note. An unclean trial falls back on the current log.
+
 ## S10 - Inspect test outcomes
 
 - Enable a built-in or external observer for this daemon. Inspect pass/fail annotations linked to Bash exits without adding messages to model history.

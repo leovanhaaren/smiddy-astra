@@ -31,3 +31,5 @@ jobs:
           "$RUNNER_TEMP/pty/bin/python" tests/opencode_go.py target/release/smiddy
           "$RUNNER_TEMP/pty/bin/python" tests/claude.py target/release/smiddy
           "$RUNNER_TEMP/pty/bin/python" tests/observer.py target/release/smiddy
+          cargo build --locked
+          "$RUNNER_TEMP/pty/bin/python" tests/handoff.py target/release/smiddy target/debug/smiddy

@@ -79,7 +79,7 @@ pub fn send(home: &Path, cmd: &Command, start: bool) -> Result<Value> {
     socket.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut reader = BufReader::new(socket);
     let hello = receive(&mut reader)?;
-    ensure!(hello["protocol"] == 1 && hello["build"] == build());
+    ensure!(hello["protocol"] == 1 && handoff::matches(home, &hello)?);
     writeln!(reader.get_mut(), "{}", json!({"protocol":1,"command":cmd}))?;
     receive(&mut reader)
 }
@@ -102,7 +102,7 @@ fn watch(home: PathBuf, tx: SyncSender<Update>) {
             && send(
                 &home,
                 &Command::Status { id: String::new() },
-                launch || home.join(SOCKET).exists(),
+                launch || home.join(SOCKET).exists() || handoff::pending(&home),
             )
             .is_ok()
         {
