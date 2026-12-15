@@ -57,6 +57,14 @@ Set `SMIDDY_INSPECT=0` for both client and daemon to disable inspection and repl
 4. Type while connecting. Enter sends when connected. Backspace edits; Ctrl+C shelves a draft, Ctrl+U swaps it back. With no draft Ctrl+C cancels the current attempt locally, not necessarily provider billing. PgUp/PgDn scroll recent output; End follows the tail. Ctrl+Q detaches, discarding local drafts.
 5. Reopen with the same executable and profile. To change versions or refresh credentials, detach clients and run `target/release/smiddy stop` with that profile. It requests a drain, not a forced shutdown. Wait for the socket to disappear before starting again.
 
+## Switch to explabs (billable)
+
+Use a fresh private `SMIDDY_HOME` and set `EXPLABS_API_KEY` privately before starting its daemon. In that profile's `config.json`, use `"provider":"explabs"` and `"model":"mimo-v2.6-flash"`. Keep sending disabled until you've reviewed the tool permissions below. Stop and restart the daemon after changing provider. Sessions stay with their original provider; use a new session for a different provider. To switch back, return to the original profile or omit `provider`, restore the OpenRouter model and key, and restart.
+
+Do not open an explabs profile with an older binary: older versions lack provider isolation. Restore a pre-upgrade backup to downgrade.
+
+The private log retains explabs reasoning separately from the visible answer and sends it back in assistant history. Missing usage is unknown, not zero. To try the file question **offline**, use the test environment below and run `python tests/explabs.py target/release/smiddy`. This checks “What color is in note? Use read.” over local TLS, then restarts and verifies the follow-up.
+
 ## Read the loop and run its test
 
 Run the offline exercise below from the repository. It builds and tests a tiny disposable Rust project through the real daemon, checks the exact follow-up history, then exercises malformed streams and crash recovery.
@@ -115,7 +123,7 @@ For your own trusted workspace, add `"mutations":true` alongside `"tools":true`.
 
 The daemon runs one serial loop per active session and serializes SQLite writes on one runtime thread. It records admission before dispatch intent, intent before HTTP, and timed frame groups before display. A durable admission without intent can start after restart. An intent without settlement becomes interrupted: Ctrl+R retries the latest interrupted attempt with the original inputs and **may cost again**. Never assume an uncertain submission failed; check the transcript before sending again. Only completed turns enter subsequent turns’ history. A storage fault stops dispatch; fix storage and restart to recover. Keep the whole profile private, including WAL files. Back up the directory with the daemon stopped. No power-loss guarantee.
 
-The OpenRouter route uses streaming Chat Completions with optional native tools. The local exercise uses the same decoder, a separate loopback-only certificate and a dummy credential. Offline tests do not certify live access. Transport errors and headers stay out of the log; known key matches are rejected or marked omitted. Arbitrary text can still contain secrets. Trust the profile, its ancestors and processes running as your user. This is not a sandbox.
+OpenRouter (default) and explabs use streaming Chat Completions with optional native tools. The local exercise uses the same decoder, a separate loopback-only certificate and a dummy credential. Offline tests do not certify live access. Transport errors and headers stay out of the log; known key matches are rejected or marked omitted. Arbitrary text can still contain secrets. Trust the profile, its ancestors and processes running as your user. This is not a sandbox.
 
 Limits: 32 KiB draft and system prompt each, 512 KiB per answer or reasoning stream, 8 MB response, 5 minutes per request. Up to 10,000 sessions. The client reads all conversation projections on attach and keeps a rolling window of recent text per session; older events stay on disk. Use a fresh profile if history exceeds local or model limits. There is no automatic pruning.
 

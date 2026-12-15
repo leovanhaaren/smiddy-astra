@@ -96,9 +96,13 @@ pub fn run(home: &Path) -> Result<()> {
                 }
                 input.extend_from_slice(&pieces);
                 let offered = request["tools"].as_array().map_or(&[][..], Vec::as_slice);
-                let reply = Stream::default().simulate(pieces, start, offered, speed, |frame| {
-                    append("stream.frame", start.elapsed().as_micros() as u64, frame)
-                })?;
+                let reply = Stream::new(revision.config.provider).simulate(
+                    pieces,
+                    start,
+                    offered,
+                    speed,
+                    |frame| append("stream.frame", start.elapsed().as_micros() as u64, frame),
+                )?;
                 let Some((settlement_seq, kind, body, us)) = events.next() else {
                     break;
                 };
@@ -113,7 +117,7 @@ pub fn run(home: &Path) -> Result<()> {
                         settled_at = Some(settlement_seq);
                     }
                     ("complete", Some(Reply::Answer(answer))) => {
-                        ensure!(body == json!({"text":answer}));
+                        ensure!(body == answer);
                         terminal = Some(kind.clone());
                     }
                     ("failed" | "cancelled" | "interrupted", _) => terminal = Some(kind.clone()),

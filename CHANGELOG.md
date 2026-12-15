@@ -1,5 +1,9 @@
 # Changes
 
+## S7 - Switch to explabs
+
+- Run the same native tools with explabs. Preserve reasoning in the private log and provider history, not the conversation. Missing usage remains unknown.
+
 ## S6 - Explain the previous failure
 
 - Keep unknown tool outcomes visible in the header even after cancellation.

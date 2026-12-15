@@ -45,6 +45,7 @@ impl Runner {
             if route.name != self.r.route
                 || !switches.is_some_and(|c| {
                     c.enabled
+                        && c.provider == route.provider
                         && (!self.r.config.tools
                             || (c.tools && (!self.r.config.mutations || c.mutations)))
                 })
@@ -83,7 +84,7 @@ impl Runner {
                 })
                 .await
             {
-                Ok(Reply::Answer(text)) => return self.event("complete", json!({"text":text})),
+                Ok(Reply::Answer(body)) => return self.event("complete", body),
                 Ok(Reply::Plan(plan)) => self.event("plan", plan)?,
                 Err(_) => {
                     return self.fail("Request failed or incomplete. Check access and stream.");
