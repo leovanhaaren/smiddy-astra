@@ -17,6 +17,20 @@ The exercise opens the same conversation again and changes the system prompt fro
 Wait for the first answer, then send another question and compare the endings.
 Use Ctrl+Q to leave each visit. The exercise removes its temporary data after visit three.
 
+## Inspect and replay
+
+Ctrl+O opens the newest turn and returns to chat without losing your draft.
+Up/Down move between turns. Enter or Right opens the step's attempt; Up/Down here move between admissions, including retries.
+Open again to browse events and individual chunks. The header shows #sequence:ordinal (zero-based within a frame) and microseconds from attempt start, not time since the previous chunk.
+Enter shows escaped JSON for that selection. Admissions include pinned settings and prompt; complete events reference the streamed answer instead of repeating it.
+Use PgUp/PgDn for long values, Left or Esc to back out one level, End to follow new events. The trace can contain private text.
+
+Run `smiddy replay 10` with the same profile to simulate the latest recorded request at 10×, or `smiddy replay 1 7` for original pacing from admission #7.
+This reads a snapshot and writes to a fresh in-memory log, without starting a daemon or contacting a provider.
+It checks the rebuilt request digest, normalized fragment order (including timing) and settlement. It does not reconstruct HTTP bytes.
+An unsettled prefix replays as interrupted, including a snapshot taken mid-reply. Recorded failures stay failed. Unsupported versions, missing intent or omitted data prevent exact replay.
+Set `SMIDDY_INSPECT=0` for both client and daemon to disable inspection and replay. Restart both to change this; recording continues. New lookup indexes are compatible with earlier readers.
+
 ## OpenRouter (billable)
 
 1. Set `OPENROUTER_API_KEY` privately in the environment that **starts** the daemon. A later client cannot change it.
@@ -41,7 +55,12 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --all-targets
 cargo build --locked --release
 uv run --no-project --with pyte==0.8.2 python tests/journey.py target/release/smiddy
+uv run --no-project --with pyte==0.8.2 python tests/inspector.py target/release/smiddy
+uv run --no-project --with pyte==0.8.2 python tests/batching.py target/release/smiddy
 uv run --no-project --with pyte==0.8.2 --with psutil==7.2.2 python tests/baseline.py target/release/smiddy
 ```
 
-The benchmark writes JSON lines. Each startup case uses three batches of 50 launches (stopped daemon, warm attach, warm with a 400 KiB answer). Times measure parsed 80×24 PTY output, not physical paint. Summary triples are median, p95, worst in milliseconds. Resource arrays are daemon then client, CPU seconds and RSS bytes. The local peer sends 1,000 content fragments plus framing. The observer samples committed events and database sizes; timestamps are monotonic nanoseconds, not exact fsync times. Use `--smoke` for a short plumbing check, not a baseline.
+The batching benchmark measures Ctrl+O to the first turn page in the running client.
+It repacks one recording with Python SQLite FULL WAL, identical indexes, final text and one transaction per row. Null interval is a final-only control; zero means per fragment. Grouping waits are modeled, not measured display times. Writer CPU includes Python; DB plus WAL is sampled before checkpoint.
+
+The baseline benchmark writes JSON lines. Each startup case uses three batches of 50 launches (stopped daemon, warm attach, warm with a 400 KiB answer). Times measure parsed 80×24 PTY output, not physical paint. Summary triples are median, p95, worst in milliseconds. Resource arrays are daemon then client, CPU seconds and RSS bytes. The local peer sends 1,000 content fragments plus framing. The observer samples committed events and database sizes; timestamps are monotonic nanoseconds, not exact fsync times. Use `--smoke` for a short plumbing check, not a baseline.

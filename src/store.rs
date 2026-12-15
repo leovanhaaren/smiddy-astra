@@ -41,11 +41,16 @@ impl Store {
         let db = Connection::open("events.db")?;
         let mode: String = db.query_row("pragma journal_mode=WAL", [], |r| r.get(0))?;
         ensure!(mode == "wal");
+        Self::init(db)
+    }
+    pub fn init(db: Connection) -> Result<Self> {
         db.execute_batch("PRAGMA synchronous=FULL;
  CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, version INTEGER NOT NULL DEFAULT 1,
  session INTEGER NOT NULL DEFAULT 1, turn TEXT NOT NULL,step INTEGER NOT NULL DEFAULT 1,
  attempt TEXT NOT NULL,wall_us INTEGER NOT NULL,offset_us INTEGER NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS trace ON events(attempt,seq);
+ CREATE INDEX IF NOT EXISTS turns ON events(seq) WHERE kind='admitted';
  CREATE INDEX IF NOT EXISTS timeline ON events(session,seq);
  CREATE UNIQUE INDEX IF NOT EXISTS admission ON events(attempt) WHERE kind='admitted';
  CREATE UNIQUE INDEX IF NOT EXISTS terminal ON events(attempt) WHERE kind IN ('complete','cancelled','failed','interrupted');")?;
