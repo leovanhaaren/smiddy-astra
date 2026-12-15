@@ -44,14 +44,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        if getattr(self.server.lab, 'explabs', False):
+        lab = self.server.lab
+        if hasattr(lab, 'go_sessions'):
+            assert self.path == '/inference/go/openai/v1/chat/completions'
+            assert self.headers['Authorization'] == 'Bearer fixture-go'
+            assert self.headers['User-Agent'].startswith('smiddy/')
+            lab.go_sessions.append(self.headers['x-opencode-session'])
+        elif getattr(lab, 'explabs', False):
             assert self.path == '/v1/chat/completions'
             assert self.headers['Authorization'] == 'Bearer fixture-explabs'
         else:
             assert self.path == '/api/v1/chat/completions'
             assert self.headers['Authorization'] == 'Bearer fixture-credential'
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-        lab = self.server.lab
+        if not hasattr(lab, 'go_sessions'):
+            assert 'x-opencode-session' not in self.headers
         lab.requests.append(req)
         mode = req['messages'][-1]['content']
         if mode == 'denied':

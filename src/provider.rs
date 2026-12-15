@@ -16,6 +16,8 @@ pub enum Provider {
     #[default]
     OpenRouter,
     Explabs,
+    #[serde(rename = "opencode-go")]
+    OpenCodeGo,
 }
 
 impl Provider {
@@ -24,13 +26,21 @@ impl Provider {
     }
     fn reasoning(self) -> &'static str {
         match self {
-            Self::OpenRouter => "reasoning",
+            Self::OpenRouter | Self::OpenCodeGo => "reasoning",
             Self::Explabs => "reasoning_content",
         }
     }
 }
 
+pub fn credential(name: &str) -> bool {
+    matches!(
+        name,
+        "OPENROUTER_API_KEY" | "EXPLABS_API_KEY" | "OPENCODE_API_KEY"
+    )
+}
+
 pub enum Reply {
+    GoDenied,
     Answer(Value),
     Plan(Value),
 }
@@ -99,6 +109,12 @@ impl Route {
                 "/api/v1/chat/completions",
                 "OPENROUTER_API_KEY",
             ),
+            Provider::OpenCodeGo => (
+                "opencode-go/v1",
+                "opencode.ai",
+                "/inference/go/openai/v1/chat/completions",
+                "OPENCODE_API_KEY",
+            ),
             Provider::Explabs => (
                 "explabs/v1",
                 "api.experientiallabs.ai",
@@ -121,11 +137,14 @@ impl Route {
             (
                 match provider {
                     Provider::OpenRouter => format!("loopback:{port}:{}", hash(&pem)),
-                    Provider::Explabs => format!("loopback:{name}:{port}:{}", hash(&pem)),
+                    Provider::Explabs | Provider::OpenCodeGo => {
+                        format!("loopback:{name}:{port}:{}", hash(&pem))
+                    }
                 },
                 match provider {
                     Provider::OpenRouter => "fixture-credential",
                     Provider::Explabs => "fixture-explabs",
+                    Provider::OpenCodeGo => "fixture-go",
                 }
                 .into(),
                 format!("https://127.0.0.1:{port}{path}"),
@@ -151,17 +170,24 @@ impl Route {
     pub async fn run(
         &self,
         request: Value,
+        conversation: Option<&str>,
         start: Instant,
         mut commit: impl FnMut(Value) -> Result<()>,
     ) -> Result<Reply> {
         let offered = request["tools"].as_array().map_or(&[][..], Vec::as_slice);
-        let mut response = self
-            .client
-            .post(&self.url)
-            .bearer_auth(&self.key)
-            .json(&request)
-            .send()
-            .await?;
+        let mut post = self.client.post(&self.url).bearer_auth(&self.key);
+        if self.provider == Provider::OpenCodeGo {
+            post = post
+                .header("User-Agent", concat!("smiddy/", env!("CARGO_PKG_VERSION")))
+                .header(
+                    "x-opencode-session",
+                    conversation.ok_or_else(|| anyhow::anyhow!("missing conversation"))?,
+                );
+        }
+        let mut response = post.json(&request).send().await?;
+        if self.provider == Provider::OpenCodeGo && response.status() == 403 {
+            return Ok(Reply::GoDenied);
+        }
         ensure!(response.status() == 200, "request denied");
         let mut stream = Stream::new(self.provider);
         let mut line = vec![];
@@ -244,7 +270,7 @@ impl Stream {
     }
     fn settle(self, offered: &[Value]) -> Result<Reply> {
         let mut body = json!({});
-        if self.provider == Provider::Explabs && !self.reason.is_empty() {
+        if !self.provider.is_default() && !self.reason.is_empty() {
             body["reasoning_content"] = Value::String(self.reason);
         }
         if self.calls.is_empty() {

@@ -177,8 +177,8 @@ async fn bash(
         .into_iter()
         .chain(extra.iter().map(String::as_str))
     {
-        // Old pinned shell_env lists predate the explabs credential.
-        if matches!(key, "EXPLABS_API_KEY" | "OPENROUTER_API_KEY") {
+        // Old pinned shell_env lists may predate a provider credential.
+        if crate::provider::credential(key) {
             continue;
         }
         if let Some(value) = env::var_os(key) {

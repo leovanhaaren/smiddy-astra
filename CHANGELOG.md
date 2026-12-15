@@ -1,5 +1,9 @@
 # Changes
 
+## S8 - Select OpenCode Go
+
+- Try MiMo-V2.6-Flash with a stable conversation ID. A 403 stops the turn and suggests checking access. Live access remains unverified.
+
 ## S7 - Switch to explabs
 
 - Run the same native tools with explabs. Preserve reasoning in the private log and provider history, not the conversation. Missing usage remains unknown.
