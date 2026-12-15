@@ -1,5 +1,6 @@
 """Local TLS peer and real terminal driver. Run with Python 3.11+ and OpenSSL 3."""
 import contextlib
+import errno
 import fcntl
 import http.server
 import json
@@ -133,8 +134,20 @@ class Terminal:
     def close(self):
         if self.process.poll() is None:
             self.key('\x11')
+            # Drain unread draws so a full PTY cannot block the writer before Ctrl+Q.
+            def exited():
+                if self.process.poll() is not None:
+                    return True
+                if select.select([self.fd], [], [], .01)[0]:
+                    try:
+                        os.read(self.fd, 65536)
+                    except OSError as exc:
+                        if exc.errno != errno.EIO:  # Linux closes the slave with EIO.
+                            raise
+                return False
+
             try:
-                until(lambda: self.process.poll() is not None, 3)
+                until(exited, 3)
                 assert self.process.returncode == 0
             except TimeoutError:
                 self.process.kill()

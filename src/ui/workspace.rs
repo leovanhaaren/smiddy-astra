@@ -149,6 +149,9 @@ impl Workspace {
         home: &Path,
         tx: &SyncSender<Update>,
     ) -> bool {
+        if self.notice.starts_with("Added #") {
+            self.notice.clear();
+        }
         if ctrl && code == KeyCode::Char('o') && trace::enabled() && self.focus != Focus::Filter {
             if !self.inspecting {
                 let session = self.current();
@@ -229,7 +232,7 @@ impl Workspace {
                 KeyCode::Esc => self.focus = Focus::Chat,
                 KeyCode::Enter | KeyCode::Right => self.focus = Focus::Detail,
                 KeyCode::Char('/') => self.focus = Focus::Filter,
-                KeyCode::Char('n') if !ctrl && self.online => {
+                KeyCode::Char('n') if !ctrl && self.online && self.notice != "storage fault" => {
                     self.filter.clear();
                     self.notice = "Adding".into();
                     issue(self.active, home.to_owned(), Command::Create, tx.clone())
@@ -313,6 +316,7 @@ impl Workspace {
             let lines = ids
                 .into_iter()
                 .skip((pos + 1).saturating_sub(list.height as usize))
+                .take(list.height as usize)
                 .map(|id| {
                     let label = self.sessions[&id].label(id);
                     if id == self.selected {

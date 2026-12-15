@@ -4,8 +4,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-import select
-import os
+import queue
 import sqlite3
 import sys
 import time
@@ -66,8 +65,9 @@ def measure(l, streams):
     before = sample(ps)
     stamps = []
     stop = threading.Event()
+    finished = queue.SimpleQueue()
     def produce(mode, send):
-        for i in range(5000):  # Rotate before the transport deadline.
+        for i in range(20 if SHORT else 4000):  # Rotate before the transport deadline.
             if stop.is_set():
                 break
             if not i % 20:
@@ -79,10 +79,24 @@ def measure(l, streams):
             else:
                 send(delta('background\n'))
             stop.wait(.05)
+        if not stop.is_set():
+            finished.put(int(mode.split(':')[1]))
     l.produce = produce
     active = [1, *range(3, streams + 2)]
     def submit(s):
         assert l.call('submit', session=s, text=f'capacity:{s}') == 'accepted'
+    def next_marker(n):
+        # The foreground request can finish between picking a marker and waiting
+        # for it. Renew settled streams before waiting for that marker on the PTY.
+        while not finished.empty():
+            s = finished.get_nowait()
+            def settled():
+                state = l.query(f'select kind from events where session={s} order by seq desc limit 1')[0][0]
+                assert state in ('intent', 'admitted', 'stream.frame', 'complete'), state
+                return state == 'complete'
+            until(settled)
+            submit(s)
+        return len(stamps) >= n
     metrics = {k: [] for k in ('echo', 'switch', 'inspect', 'visible', 'checkpoint')}
     samples = []
     draft = ''
@@ -97,8 +111,10 @@ def measure(l, streams):
         start = clock()
         while clock() - start < SECONDS * 1e9:
             if len(draft) >= 30:
-                t.key('\x7f' * len(draft))
-                draft = ''
+                marker = ':' if draft.startswith('.') else '.'
+                t.key('\x7f' * len(draft) + marker)
+                t.wait('> ' + marker)
+                draft = marker
             draft += chr(97 + len(draft) % 26)
             timed(draft[-1], '> ' + draft, 'echo')
             timed(LIST + DOWN + '\r\r', 'history tail', 'switch')
@@ -109,6 +125,7 @@ def measure(l, streams):
             t.key(OPEN)
             t.wait('> ' + draft)
             n = len(stamps) + 1
+            until(lambda: next_marker(n))
             visible = t.wait(f'line-{n:07d}')
             metrics['visible'].append(ms(stamps[n-1], visible))
             if not samples or clock() - samples[-1][0] > 1e9:
@@ -118,31 +135,18 @@ def measure(l, streams):
                 metrics['checkpoint'].append(ms(now, clock()))
                 samples.append((clock(), sample(ps), sizes, progress, psutil.virtual_memory().available))
                 assert samples[-1][-1] > 512 * 1024**2, 'memory pressure'
-            for s in active:
-                state = l.query(f'select kind from events where session={s} order by seq desc limit 1')[0][0]
-                if state == 'complete':
-                    submit(s)
-                else:
-                    assert state in ('intent', 'admitted', 'stream.frame'), state
         duration = (clock()-start)/1e9
         after = sample(ps)
     finally:
         stop.set()
-        slow.key('\x11')
-        def drain():
-            if slow.process.poll() is not None:
-                return True
-            if select.select([slow.fd], [], [], .01)[0]:
-                with contextlib.suppress(OSError):
-                    os.read(slow.fd, 65536)
-        until(drain)
+        slow.close()
     t.close()
     l.stop()
     assert l.query('pragma wal_checkpoint(truncate)')[0][0] == 0
     p95 = {k: percentile(v) for k,v in metrics.items()}
     passed = all(p95[k] <= budget for k,budget in dict(echo=32, switch=100, inspect=100, visible=50).items())
     passed &= percentile(metrics['echo'], 99) <= 75 and metrics['inspect'][0] <= 100
-    emit(duration=duration, before=before, after=after, samples=samples, ms=metrics, p95=p95,
+    emit(duration=duration, requests=len(l.requests), before=before, after=after, samples=samples, ms=metrics, p95=p95,
          frames=l.query("select count(*) from events where session!=2 and kind='stream.frame'")[0][0],
          checkpointed=l.db.stat().st_size, passed=passed, first_trace_ms=metrics['inspect'][0])
     return passed
@@ -155,7 +159,11 @@ def sweep(dormant, size):
             emit(dormant=dormant, history=size, active=streams, run=run)
             with lab() as l:
                 seed(l, dormant, size, streams)
-                passes.append(measure(l, streams))
+                try:
+                    passes.append(measure(l, streams))
+                except TimeoutError:
+                    emit(passed=False, error='timeout')
+                    passes.append(False)
         return all(passes)
     lo, hi = 0, 1
     while hi <= (4 if SHORT else 64):

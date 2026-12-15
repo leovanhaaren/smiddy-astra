@@ -323,7 +323,14 @@ impl Chat {
         self.transcript(f, body);
         self.editor(f, editor, hint, workspace)
     }
-    fn transcript(&mut self, f: &mut Frame, body: Rect) {
+    fn transcript(&mut self, f: &mut Frame, mut body: Rect) {
+        // Keep one wrap grid across the composer and the narrower detail pane.
+        if self.frozen.is_some() {
+            if f.area().width >= 100 {
+                body.width = body.width.min(f.area().width - 32);
+            }
+            body.height = body.height.min(f.area().height.saturating_sub(3));
+        }
         let width = body.width.max(1) as usize;
         let mut lines = Vec::new();
         let wanted = body.height as usize + self.scroll;

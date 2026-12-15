@@ -43,7 +43,7 @@ Open again to browse events and individual chunks. The header shows #sequence:or
 Enter shows escaped JSON for that selection. Admissions include pinned settings and prompt; complete events reference the streamed answer instead of repeating it.
 Use PgUp/PgDn for long values, Left or Esc to back out one level, End to follow new events. The trace can contain private text.
 
-Run `smiddy replay 10` with the same profile to simulate the latest recorded request at 10×, or `smiddy replay 1 7` for original pacing from admission #7.
+Run `smiddy replay 10` with the same profile to simulate the latest recorded request across all sessions at 10×, or `smiddy replay 1 7` for original pacing from admission #7.
 This reads a snapshot and writes to a fresh in-memory log, without starting a daemon or contacting a provider.
 It checks the rebuilt request digest, normalized fragment order (including timing) and settlement. It does not reconstruct HTTP bytes.
 An unsettled prefix replays as interrupted, including a snapshot taken mid-reply. Recorded failures stay failed. Unsupported versions, missing intent or omitted data prevent exact replay.

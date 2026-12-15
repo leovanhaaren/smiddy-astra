@@ -81,6 +81,14 @@ def journey(cols, rows):
 
 
 class Workspace(unittest.TestCase):
+    def test_close_with_unread_output(self):
+        with lab() as l:
+            t = Terminal(l)
+            t.wait('Ready')
+            t.key(LIST * 256)
+            t.close()
+            self.assertEqual(t.process.returncode, 0)
+
     def test_narrow(self):
         journey(80, 24)
 
@@ -110,6 +118,22 @@ class Workspace(unittest.TestCase):
             t.key(END)
             t.wait('newer')
             t.wait('0 unread')
+
+    def test_wide_history_keeps_wrap_grid(self):
+        with lab() as l:
+            t = Terminal(l, 120, 40)
+            t.wait('Ready')
+            lines = '\n'.join(f'{i:03d} ' + 'x' * 100 for i in range(60))
+            self.assertEqual(l.call('submit', text=lines), 'accepted')
+            t.wait('from first')
+            t.key(LIST + '\r\x1b[5~')
+            t.wait('history')
+            t.wait('Enter chat')
+            top = t.screen.display[1][32:].strip()
+            self.assertTrue(top)
+            t.key('\rtyped')
+            t.wait('> typed')
+            self.assertEqual(t.screen.display[1].strip(), top)
 
     def test_recover_both(self):
         with lab() as l:
