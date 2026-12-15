@@ -1,5 +1,10 @@
 # Changes
 
+## S5 - Repair a failing fixture
+
+- Opt in to exact edits and whole-file writes. Check the original hash or require absence before publishing a change.
+- Inspect prior, intended and observed hashes. Unsettled mutations pause after restart.
+
 ## S4 - Read the loop and run its test
 
 - Opt in to serial read and Bash calls with editable descriptions. Inspect arguments, results and model steps with Ctrl+O.

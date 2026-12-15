@@ -74,6 +74,23 @@ Read uses a one-based line offset and optional line limit. Each result includes 
 
 A committed plan can resume at the next unstarted call. An intent without a result, including during cancellation, pauses the session permanently. Inspect the trace and check files, processes and external state before starting another session. An orphan may still be running; never kill based on recorded PID alone. This is not an exactly-once execution guarantee. Offline replay currently rejects tool attempts. Back up the stopped profile before upgrading. To roll back, use the old binary with a separate compatible profile; keep newer logs for inspection.
 
+## Repair a failing fixture
+
+From a Git checkout with the same prerequisites as above, run:
+
+```sh
+cargo build --locked
+uv run --no-project --with pyte==0.8.2 python tests/repair.py target/debug/smiddy
+```
+
+A scripted local peer adds a failing regression test with `write` and fixes the stream fixture with `edit` in a temporary clone. Look for the one-line diff and the result after reconnect.
+
+For your own trusted workspace, add `"mutations":true` alongside `"tools":true`. Edit the profile's `prompts/tools/edit.md` and `write.md` before sending. Set mutations false to block future dispatch on turns using these tools. This does **not** disable shell writes. Back up the stopped profile before upgrading; restore it to roll back to an older binary.
+
+- Use relative paths without symlinks, empty, dot or parent components. Parent directories must exist. Use the lowercase whole-file SHA-256 from any page of `read` for files up to 1 MiB. `write` accepts `content` and requires that hash or `"absent"` to create. `edit` accepts 1-64 exact, unique, disjoint `old`/`new` pairs against the same original. Arguments fit in 32 KiB.
+- Use ordinary single-link UTF-8 files up to 1 MiB. Replacement preserves rwx bits, not ownership, ACLs or extended attributes. Special modes are rejected. Creation uses 0600. Changes serialize across sessions; staging and atomic publication use the same directory. Check Inspector for intended and observed hashes.
+- Avoid concurrent external writers, including Bash. A final check cannot exclude every race with rename. After an unknown outcome, inspect the target, diff and any leftover `.smiddy-*` staging file before proceeding. A crash during creation may leave both names linked to the same file. Never infer authorship from matching bytes.
+
 ## Boundaries
 
 The daemon runs one serial loop per active session and serializes SQLite writes on one runtime thread. It records admission before dispatch intent, intent before HTTP, and timed frame groups before display. A durable admission without intent can start after restart. An intent without settlement becomes interrupted: Ctrl+R retries the latest interrupted attempt with the original inputs and **may cost again**. Never assume an uncertain submission failed; check the transcript before sending again. Only completed turns enter subsequent turns’ history. A storage fault stops dispatch; fix storage and restart to recover. Keep the whole profile private, including WAL files. Back up the directory with the daemon stopped. No power-loss guarantee.

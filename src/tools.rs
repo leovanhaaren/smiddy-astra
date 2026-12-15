@@ -11,30 +11,38 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
+mod change;
+
 const BYTES: usize = 50_000;
 const LINES: usize = 2000;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Descriptions {
     pub read: String,
     pub bash: String,
+    #[serde(default)]
+    pub changes: Option<[String; 2]>,
 }
 impl Descriptions {
     pub fn schemas(&self) -> Value {
         let tool = |name: &str, description: &str, properties: Value, required: &str| json!({"type":"function","function":{"name":name,"description":description,"parameters":{"type":"object","properties":properties,"required":[required],"additionalProperties":false}}});
-        json!([
+        let mut schemas = vec![
             tool(
                 "read",
                 &self.read,
                 json!({"path":{"type":"string"},"offset":{"type":"integer","minimum":1},"limit":{"type":"integer","minimum":1,"maximum":LINES}}),
-                "path"
+                "path",
             ),
             tool(
                 "bash",
                 &self.bash,
                 json!({"command":{"type":"string"}}),
-                "command"
-            )
-        ])
+                "command",
+            ),
+        ];
+        if let Some([edit, write]) = &self.changes {
+            schemas.extend(change::schemas(edit, write));
+        }
+        Value::Array(schemas)
     }
 }
 #[derive(Deserialize)]
@@ -60,6 +68,7 @@ struct Shell {
 pub enum Action {
     Read(Page),
     Bash(String),
+    Change(change::Change),
 }
 impl Action {
     pub fn parse(name: &str, args: &str) -> Result<Self> {
@@ -76,17 +85,42 @@ impl Action {
                 ensure!(valid(&s.command));
                 Ok(Self::Bash(s.command))
             }
+            "edit" | "write" => Ok(Self::Change(change::Change::parse(name, args)?)),
             _ => anyhow::bail!("unknown tool"),
         }
     }
 }
-fn read(page: Page, cwd: &Path) -> Result<Value> {
+pub enum Prepared {
+    Read(Page),
+    Bash(String),
+    Change(Box<change::Prepared>),
+}
+impl Action {
+    pub async fn prepare(self, cwd: &Path, intent: &mut Value) -> Result<Prepared> {
+        Ok(match self {
+            Self::Read(p) => Prepared::Read(p),
+            Self::Bash(cmd) => Prepared::Bash(cmd),
+            Self::Change(c) => Prepared::Change(Box::new(c.prepare(cwd, intent).await?)),
+        })
+    }
+}
+fn read(page: Page, cwd: &Path, mutations: bool) -> Result<Value> {
     let file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(cwd.join(page.path))?;
+        .open(cwd.join(&page.path))?;
     ensure!(file.metadata()?.is_file());
-    let mut input = BufReader::new(file);
+    if mutations && file.metadata()?.len() <= change::LIMIT {
+        let mut bytes = vec![];
+        file.take(change::LIMIT + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 <= change::LIMIT);
+        let mut result = lines(page, bytes.as_slice())?;
+        result["sha256"] = json!(crate::store::hash(&bytes));
+        return Ok(result);
+    }
+    lines(page, BufReader::new(file))
+}
+fn lines(page: Page, mut input: impl BufRead) -> Result<Value> {
     for _ in 1..page.offset {
         if input.skip_until(b'\n')? == 0 {
             break;
@@ -201,18 +235,22 @@ async fn bash(
     )
 }
 pub async fn execute(
-    action: Action,
+    action: Prepared,
     cwd: &Path,
     extra: &[String],
+    mutations: bool,
     notify: impl Fn(Progress<'_>) -> Result<()>,
 ) -> Result<Value> {
     match action {
-        Action::Read(page) => {
+        Prepared::Read(page) => {
             let cwd = cwd.to_owned();
-            Ok(tokio::task::spawn_blocking(move || read(page, &cwd))
-                .await?
-                .unwrap_or_else(|_| json!({"error":"Cannot read regular file"})))
+            Ok(
+                tokio::task::spawn_blocking(move || read(page, &cwd, mutations))
+                    .await?
+                    .unwrap_or_else(|_| json!({"error":"Cannot read regular file"})),
+            )
         }
-        Action::Bash(cmd) => bash(cmd, cwd, extra, notify).await,
+        Prepared::Change(change) => change.execute().await,
+        Prepared::Bash(cmd) => bash(cmd, cwd, extra, notify).await,
     }
 }

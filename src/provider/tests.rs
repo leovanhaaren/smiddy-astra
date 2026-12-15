@@ -61,7 +61,7 @@ fn rejects_invalid_plans_before_dispatch() {
             .event("[DONE]", 2, "fixture-credential", &mut |_| Ok(()))
             .unwrap()
     );
-    assert!(stream.settle(false).is_err());
+    assert!(stream.settle(&[]).is_err());
 }
 
 #[test]

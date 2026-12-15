@@ -111,7 +111,7 @@ impl Route {
         start: Instant,
         mut commit: impl FnMut(Value) -> Result<()>,
     ) -> Result<Reply> {
-        let enabled = request.get("tools").is_some();
+        let offered = request["tools"].as_array().map_or(&[][..], Vec::as_slice);
         let mut response = self
             .client
             .post(&self.url)
@@ -150,7 +150,7 @@ impl Route {
                     )?;
                     data.clear();
                     if done {
-                        return stream.settle(enabled);
+                        return stream.settle(offered);
                     }
                 } else if let Some(value) = field.strip_prefix("data:") {
                     data.push_str(value.strip_prefix(' ').unwrap_or(value));
@@ -191,11 +191,10 @@ impl Default for Stream {
     }
 }
 impl Stream {
-    fn settle(self, enabled: bool) -> Result<Reply> {
+    fn settle(self, offered: &[Value]) -> Result<Reply> {
         if self.calls.is_empty() {
             return Ok(Reply::Answer(self.answer));
         }
-        ensure!(enabled);
         let mut ids = HashSet::new();
         let mut calls = vec![];
         for (index, c) in self.calls {
@@ -204,6 +203,7 @@ impl Stream {
                     && !c.id.trim().is_empty()
                     && ids.insert(c.id.clone())
             );
+            ensure!(offered.iter().any(|t| t["function"]["name"] == c.name));
             Action::parse(&c.name, &c.args)?;
             calls.push(
                 json!({"type":"function","id":c.id,"function":{"name":c.name,"arguments":c.args}}),

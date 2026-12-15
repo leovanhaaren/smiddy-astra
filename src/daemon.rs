@@ -50,6 +50,14 @@ fn defaults() -> Result<()> {
             "prompts/tools/bash.md",
             "Run a Bash command in the workspace. Returns merged output tail, exit and timeout. 120 seconds.\n",
         ),
+        (
+            "prompts/tools/edit.md",
+            "Apply exact unique non-overlapping edits to one original UTF-8 workspace file. Use relative path and sha256 from read.\n",
+        ),
+        (
+            "prompts/tools/write.md",
+            "Write UTF-8 text at a relative workspace path. Use sha256 from read to overwrite or 'absent' to create.\n",
+        ),
         ("prompts/system.md", "You are a helpful coding assistant.\n"),
     ] {
         match File::create_new(path) {
@@ -75,11 +83,23 @@ fn uncertain(kind: &str) -> bool {
 fn unknown() -> Value {
     json!({"text":"Tool outcome unknown. Check workspace and processes. Start a new session."})
 }
-fn descriptions() -> Result<tools::Descriptions> {
+fn descriptions(mutations: bool) -> Result<tools::Descriptions> {
     let read = input("prompts/tools/read.md", 8192)?;
     let bash = input("prompts/tools/bash.md", 8192)?;
     ensure!(!read.trim().is_empty() && !bash.trim().is_empty());
-    Ok(tools::Descriptions { read, bash })
+    let changes = if mutations {
+        let edit = input("prompts/tools/edit.md", 8192)?;
+        let write = input("prompts/tools/write.md", 8192)?;
+        ensure!(!edit.trim().is_empty() && !write.trim().is_empty());
+        Some([edit, write])
+    } else {
+        None
+    };
+    Ok(tools::Descriptions {
+        read,
+        bash,
+        changes,
+    })
 }
 impl State {
     fn fault(&mut self) -> Value {
@@ -275,7 +295,7 @@ impl State {
                 return Ok(status("check system prompt"));
             };
             let descriptions = if config.tools {
-                let Ok(desc) = descriptions() else {
+                let Ok(desc) = descriptions(config.mutations) else {
                     return Ok(status("Check tool descriptions"));
                 };
                 if config.shell_env.values().flatten().any(|k| {
@@ -322,10 +342,11 @@ impl State {
             )
         };
         let rev = serde_json::to_string(&r)?;
-        if r.descriptions
-            .as_ref()
-            .is_some_and(|d| !self.route.safe(&d.read) || !self.route.safe(&d.bash))
-            || r.route != self.route.name
+        if r.descriptions.as_ref().is_some_and(|d| {
+            !self.route.safe(&d.read)
+                || !self.route.safe(&d.bash)
+                || d.changes.iter().flatten().any(|s| !self.route.safe(s))
+        }) || r.route != self.route.name
             || ![&rev, &text, &workspace, &r.system, &r.config.model]
                 .into_iter()
                 .all(|s| self.route.safe(s))

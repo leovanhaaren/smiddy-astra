@@ -18,6 +18,8 @@ pub struct Config {
     #[serde(default)]
     pub tools: bool,
     #[serde(default)]
+    pub mutations: bool,
+    #[serde(default)]
     pub shell_env: std::collections::BTreeMap<String, Vec<String>>,
 }
 
