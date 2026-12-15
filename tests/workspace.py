@@ -30,11 +30,17 @@ def journey(cols, rows):
         t.key('café' + LIST + 'n')
         t.wait('Added #2')
         t.key(DOWN + '\r\rhold\r')
+        # The wide list already previews #1's identical greeting. Do not step
+        # past intent until #2 has a committed chunk for the Inspector to select.
+        t.wait('Replying  #2 ')
         t.wait('Hello café')
+        frame = until(lambda: l.query(
+            "select seq from events where session=2 and kind='stream.frame' order by seq limit 1"))
         until(lambda: len(l.requests) == 2)
         assert l.call('submit', text='busy', session=2) == 'busy'
         t.key('typing' + OPEN + '\r\r' + DOWN * 2 + '\r')
         t.wait('Event JSON')
+        t.wait(f'Chunk #{frame[0][0]}:0')
         t.wait('Hello café')
         anchor = settled_grid(t)
         t.key(OPEN + ' while switching' + LIST + UP + '\r\r!')
