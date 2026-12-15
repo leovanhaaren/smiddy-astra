@@ -70,6 +70,8 @@ Use a separate private profile. Configure absolute paths to a trusted native Cla
 
 Restart on provider changes. Set enabled true only if you accept subscription charges including possible overage. No spend cap: the required HTTP field max_tokens does not limit Claude. Only first-party Pro/Max CLI login is supported. Child processes receive a minimal environment, not API keys. Smiddy rejects project settings and MCP files in the workspace or ancestors, and user settings with environment overrides, key helpers, hooks or enabled plugins. It requests no MCP servers, disables hooks and asks Claude to deny actions needing prompts. Already permitted commands can still execute without confirmation. This is not a sandbox.
 
+You must verify executable ownership and permissions yourself. A turn is limited to five minutes, 128 KiB per JSON line and 8 MiB total. Exceeding a limit after dispatch locks the conversation. CLI stderr is discarded to avoid capturing sensitive diagnostics.
+
 Claude owns prompts, tools and transcripts. Smiddy keeps observed chunks, uses, results, denials, usage and gaps in its private trace, not hidden steps. Exact replay is unavailable for profiles containing Claude events. Missing history, cancellation or an uncertain external result after dispatch locks the conversation for inspection. Check the workspace, billing and surviving processes before starting another session. To disable new turns set enabled false. Drain and return to your original profile to roll back; never downgrade in place.
 
 ## Select OpenCode Go (billable, live access unverified)

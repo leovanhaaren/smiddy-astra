@@ -61,6 +61,9 @@ impl Policy {
                 ".claude/settings.json",
                 ".claude/settings.local.json",
             ] {
+                if dir == Path::new(&self.home) && path == ".claude/settings.json" {
+                    continue; // User policy is checked separately below.
+                }
                 ensure!(!dir.join(path).try_exists()?);
             }
         }
@@ -206,6 +209,10 @@ impl Stream {
                     match (kind, block["type"].as_str()) {
                         ("assistant", Some("text")) => {
                             let full = block["text"].as_str().context("text")?;
+                            if self.partial.starts_with(full) {
+                                self.partial.drain(..full.len());
+                                continue;
+                            }
                             let suffix = full
                                 .strip_prefix(&self.partial)
                                 .context("divergent stream")?;

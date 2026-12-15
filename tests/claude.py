@@ -69,7 +69,10 @@ else:
 if mode != 'whole':
     for chunk in (text[:2], text[2:]):
         emit('stream_event', event=dict(type='content_block_delta', delta=dict(type='text_delta', text=chunk)))
-block('assistant', type='text', text=text)
+if mode == 'multi':
+    emit('assistant', message=dict(content=[dict(type='text', text=s) for s in (text[:2], text[2:])]))
+else:
+    block('assistant', type='text', text=text)
 emit('rate_limit_event', rate_limit_info=dict(isUsingOverage=mode=='overage'))
 if mode != 'eof':
     emit('result', subtype='success', is_error=False, result=text, permission_denials=denials,
@@ -136,7 +139,7 @@ class Claude(unittest.TestCase):
     def test_outcomes(self):
         for mode, terminal in [('version','failed'), ('key','failed'), ('foreign','unknown'),
                                ('wrong','unknown'), ('eof','unknown'), ('overage','unknown'),
-                               ('deny','complete'), ('whole','complete')]:
+                               ('deny','complete'), ('whole','complete'), ('multi','complete')]:
             with self.subTest(mode=mode), lab() as l:
                 setup(l, mode)
                 t = start(l)
@@ -149,8 +152,9 @@ class Claude(unittest.TestCase):
                     self.assertTrue(events(l, 'claude.output')[0]['is_error'])
                 if mode == 'overage':
                     t.wait('Claude reports overage.')
-                if mode == 'whole':
+                if mode in ('whole', 'multi'):
                     t.wait('orchid')
+                    self.assertEqual(events(l, 'complete')[0]['text'], 'orchid')
 
     def test_guards(self):
         with lab() as l:
@@ -160,10 +164,19 @@ class Claude(unittest.TestCase):
             setup(l, workspace='/')
             self.assertEqual(l.call('submit', text='read'), 'Check Claude trust and billing')
             setup(l)
+            settings = l.home / '.claude/settings.json'
+            settings.parent.mkdir()
+            settings.write_text('{"hooks":{}}')
+            self.assertEqual(l.call('submit', text='read'), 'accepted')
+            until(lambda: l.last() == 'failed')
+            settings.write_text('{}')
             (l.home / '.mcp.json').write_text('{}')
             self.assertEqual(l.call('submit', text='read'), 'accepted')
             until(lambda: l.last() == 'failed')
             self.assertFalse((l.home / 'calls').exists())
+            (l.home / '.mcp.json').unlink()
+            self.assertEqual(l.call('submit', text='read'), 'accepted')
+            until(lambda: l.last() == 'complete')
 
     def test_interruption(self):
         for crash in (True, False):
