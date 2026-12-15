@@ -1,5 +1,7 @@
+mod closed;
 use crate::store::Store;
 use anyhow::Result;
+pub use closed::run as closed;
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

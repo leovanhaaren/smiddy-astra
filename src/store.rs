@@ -136,6 +136,9 @@ impl Store {
         Ok(())
     }
     pub fn request(&self, a: &Admission, r: &Revision) -> Result<Option<Value>> {
+        self.request_at(a, r, i64::MAX)
+    }
+    pub fn request_at(&self, a: &Admission, r: &Revision, through: i64) -> Result<Option<Value>> {
         let mut messages = vec![json!({"role":"system","content":r.system})];
         let mut size = r.system.len() + a.text.len();
         let mut q=self.0.prepare("SELECT a.body,c.body,c.turn FROM events c JOIN events a ON a.attempt=c.attempt AND a.kind='admitted' WHERE c.kind='complete' AND c.session=? AND c.seq<=? ORDER BY c.seq")?;
@@ -145,7 +148,12 @@ impl Store {
             let answer: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
             size += past.text.len() + answer["text"].as_str().unwrap_or_default().len() + 64;
             messages.push(json!({"role":"user","content":past.text}));
-            if !self.history(&row.get::<_, String>(2)?, &mut messages, &mut size)? {
+            if !self.history(
+                &row.get::<_, String>(2)?,
+                a.cutoff,
+                &mut messages,
+                &mut size,
+            )? {
                 return Ok(None);
             }
             messages.push(json!({"role":"assistant","content":answer["text"]}));
@@ -156,7 +164,7 @@ impl Store {
             [&a.id],
             |r| r.get(0),
         )?;
-        if !self.history(&turn, &mut messages, &mut size)? {
+        if !self.history(&turn, through, &mut messages, &mut size)? {
             return Ok(None);
         }
         let mut req = json!({"messages":messages,"model":r.config.model,"max_tokens":r.config.max_tokens,"stream":true});
@@ -165,11 +173,17 @@ impl Store {
         }
         Ok(Some(req))
     }
-    fn history(&self, turn: &str, messages: &mut Vec<Value>, size: &mut usize) -> Result<bool> {
+    fn history(
+        &self,
+        turn: &str,
+        through: i64,
+        messages: &mut Vec<Value>,
+        size: &mut usize,
+    ) -> Result<bool> {
         let mut q = self.0.prepare(
-            "SELECT body FROM events WHERE turn=? AND kind IN ('plan','tool.result') ORDER BY seq",
+            "SELECT body FROM events WHERE turn=? AND seq<=? AND kind IN ('plan','tool.result') ORDER BY seq",
         )?;
-        let mut rows = q.query([turn])?;
+        let mut rows = q.query(params![turn, through])?;
         while let Some(row) = rows.next()? {
             let s: String = row.get(0)?;
             *size += s.len();

@@ -36,14 +36,14 @@ struct Call {
     args: String,
 }
 impl Call {
-    fn extend(&mut self, part: Fragment, key: &str) -> Result<()> {
+    fn extend(&mut self, part: Fragment, key: Option<&str>) -> Result<()> {
         ensure!(part.r#type.is_none_or(|t| t == "function"));
         let fun = part.function.unwrap_or_default();
         for (field, next) in [(&mut self.id, part.id), (&mut self.name, fun.name)] {
             if let Some(value) = next {
                 ensure!(
                     value.len() <= 256
-                        && !value.contains(key)
+                        && key.is_none_or(|k| !value.contains(k))
                         && (field.is_empty() || value.is_empty() || value == *field)
                 );
                 if !value.is_empty() {
@@ -54,9 +54,9 @@ impl Call {
         if let Some(s) = fun.arguments {
             let from = self
                 .args
-                .floor_char_boundary(self.args.len().saturating_sub(key.len()));
+                .floor_char_boundary(self.args.len().saturating_sub(key.map_or(0, str::len)));
             self.args.push_str(&s);
-            ensure!(self.args.len() <= 32768 && !self.args[from..].contains(key));
+            ensure!(self.args.len() <= 32768 && key.is_none_or(|k| !self.args[from..].contains(k)));
         }
         Ok(())
     }
@@ -277,7 +277,7 @@ impl Stream {
                         self.calls
                             .entry(part.index)
                             .or_default()
-                            .extend(part, key)?;
+                            .extend(part, Some(key))?;
                     }
                     item["tool_calls"] = d["tool_calls"].clone();
                 }
@@ -347,10 +347,11 @@ impl Stream {
     pub fn simulate(
         mut self,
         pieces: Vec<Value>,
+        start: Instant,
+        offered: &[Value],
         speed: u64,
         mut commit: impl FnMut(Value) -> Result<()>,
-    ) -> Result<(String, bool)> {
-        let start = Instant::now();
+    ) -> Result<Option<Reply>> {
         let mut last = 0;
         let mut done = false;
         for piece in pieces {
@@ -370,7 +371,7 @@ impl Stream {
                     .as_object()
                     .is_some_and(|obj| obj.keys().all(|k| matches!(
                         k.as_str(),
-                        "us" | "finish" | "done" | "usage" | "text" | "reasoning"
+                        "us" | "finish" | "done" | "usage" | "text" | "reasoning" | "tool_calls"
                     )))
             );
             for field in ["text", "reasoning"] {
@@ -382,8 +383,26 @@ impl Stream {
                     }
                 }
             }
+            if let Some(parts) = piece.get("tool_calls") {
+                let parts: Vec<Fragment> = serde_json::from_value(parts.clone())?;
+                ensure!(!self.finish || parts.is_empty());
+                for part in parts {
+                    ensure!(part.index < 16);
+                    self.calls
+                        .entry(part.index)
+                        .or_default()
+                        .extend(part, None)?;
+                }
+            }
             if piece.get("finish").is_some() {
-                ensure!(piece["finish"] == "stop");
+                ensure!(
+                    piece["finish"]
+                        == if self.calls.is_empty() {
+                            "stop"
+                        } else {
+                            "tool_calls"
+                        }
+                );
                 self.finish = true;
             }
             if piece.get("done").is_some() {
@@ -394,6 +413,6 @@ impl Stream {
             self.pack(done, &mut commit)?;
         }
         self.flush(&mut commit)?;
-        Ok((self.answer, done))
+        done.then(|| self.settle(offered)).transpose()
     }
 }

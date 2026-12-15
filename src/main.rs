@@ -77,16 +77,18 @@ fn check_socket(path: &Path) -> Result<bool> {
         Err(e) => Err(e.into()),
     }
 }
-fn profile() -> Result<PathBuf> {
+fn profile(create: bool) -> Result<PathBuf> {
     let home = match env::var_os("SMIDDY_HOME") {
         Some(p) => PathBuf::from(p),
         None => PathBuf::from(env::var("HOME")?).join(".smiddy"),
     };
     ensure!(home.is_absolute() && home.join(SOCKET).as_os_str().len() < 104);
-    match fs::DirBuilder::new().mode(0o700).create(&home) {
-        Ok(()) => (),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-        Err(e) => return Err(e.into()),
+    if create {
+        match fs::DirBuilder::new().mode(0o700).create(&home) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(e.into()),
+        }
     }
     let m = fs::symlink_metadata(&home)?;
     ensure!(m.is_dir() && m.uid() == uid() && m.mode() & 0o077 == 0);
@@ -103,8 +105,10 @@ fn run() -> Result<()> {
     unsafe {
         libc::umask(0o077);
     }
-    let home = profile()?;
-    match env::args().nth(1).as_deref() {
+    let command = env::args().nth(1);
+    let home = profile(!matches!(command.as_deref(), Some("trace" | "replay")))?;
+    match command.as_deref() {
+        Some("trace") if trace::enabled() => trace::closed(&home),
         Some("daemon") => {
             env::set_current_dir(home)?;
             daemon::run()

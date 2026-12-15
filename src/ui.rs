@@ -203,6 +203,25 @@ struct Chat {
     frozen: Option<Transcript>,
     scroll: usize,
 }
+#[test]
+fn late_cancel_ack_cannot_hide_unknown_effect() {
+    use ratatui::{Terminal, backend::TestBackend};
+    let mut chat = Chat::default();
+    chat.row(&serde_json::json!([
+        1,
+        "attempt",
+        "unknown",
+        "Tool outcome unknown. Check workspace."
+    ]));
+    chat.reply("cancelled".into());
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let frame = terminal
+        .draw(|f| chat.draw(f, true, String::new(), false))
+        .unwrap();
+    let header: String = (0..80).map(|x| frame.buffer[(x, 0)].symbol()).collect();
+    assert!(header.contains("Tool outcome unknown"), "{header}");
+}
+
 impl Chat {
     fn type_char(&mut self, c: char) {
         if !c.is_control()
@@ -301,6 +320,8 @@ impl Chat {
         .areas(f.area());
         let status = if !online {
             "Connecting - check profile or daemon if delayed"
+        } else if self.kind == "unknown" {
+            "Tool outcome unknown"
         } else if !self.notice.is_empty() {
             &self.notice
         } else if self.pending.is_some() {
@@ -311,7 +332,6 @@ impl Chat {
                 "plan" | "tool.intent" | "tool.spawn" | "tool.output" | "tool.result" => {
                     "Running tools"
                 }
-                "unknown" => "Tool outcome unknown",
                 "interrupted" => "Interrupted - Ctrl+R retry (may cost again)",
                 _ => "Ready",
             }
