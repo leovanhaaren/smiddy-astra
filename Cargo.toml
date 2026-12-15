@@ -1,0 +1,21 @@
+[package]
+name = "smiddy"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
+uuid = { version = "1", features = ["v4"] }
+unicode-segmentation = "1"
+unicode-width = "0.2"
+
+[profile.release]
+strip = true

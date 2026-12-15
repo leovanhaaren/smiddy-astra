@@ -1,0 +1,154 @@
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub model: String,
+    pub max_tokens: u32,
+    pub enabled: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Revision {
+    pub config: Config,
+    pub system: String,
+    pub route: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Admission {
+    pub id: String,
+    pub digest: String,
+    pub revision: String,
+    pub text: String,
+    pub cutoff: i64,
+    pub workspace: String,
+    pub retry_of: Option<String>,
+}
+
+pub struct Store(pub Connection);
+impl Store {
+    pub fn open() -> Result<Self> {
+        let db = Connection::open("events.db")?;
+        let mode: String = db.query_row("pragma journal_mode=WAL", [], |r| r.get(0))?;
+        ensure!(mode == "wal");
+        db.execute_batch("PRAGMA synchronous=FULL;
+ CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY,body TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, version INTEGER NOT NULL DEFAULT 1,
+ session INTEGER NOT NULL DEFAULT 1, turn TEXT NOT NULL,step INTEGER NOT NULL DEFAULT 1,
+ attempt TEXT NOT NULL,wall_us INTEGER NOT NULL,offset_us INTEGER NOT NULL,kind TEXT NOT NULL,body TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS timeline ON events(session,seq);
+ CREATE UNIQUE INDEX IF NOT EXISTS admission ON events(attempt) WHERE kind='admitted';
+ CREATE UNIQUE INDEX IF NOT EXISTS terminal ON events(attempt) WHERE kind IN ('complete','cancelled','failed','interrupted');")?;
+        ensure!(!db.prepare("SELECT 1 FROM events WHERE version!=1 OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted')")?.exists([])?);
+        Ok(Self(db))
+    }
+    pub fn last(&self) -> Result<(i64, String, String, String)> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT seq,kind,turn,attempt FROM events ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?
+            .unwrap_or_default())
+    }
+    pub fn admission(&self, id: &str) -> Result<Option<Admission>> {
+        let row: Option<String> = self
+            .0
+            .query_row(
+                "SELECT body FROM events WHERE attempt=? AND kind='admitted'",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(row.map(|s| serde_json::from_str(&s)).transpose()?)
+    }
+    pub fn revision(&self, id: &str) -> Result<Revision> {
+        let s: String = self
+            .0
+            .query_row("SELECT body FROM revisions WHERE id=?", [id], |r| r.get(0))?;
+        ensure!(hash(s.as_bytes()) == id);
+        Ok(serde_json::from_str(&s)?)
+    }
+    pub fn append(&self, turn: &str, id: &str, kind: &str, us: u64, body: Value) -> Result<()> {
+        let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64;
+        self.0.execute(
+            "INSERT INTO events(turn,attempt,wall_us,offset_us,kind,body) VALUES(?,?,?,?,?,?)",
+            params![turn, id, wall, us, kind, body.to_string()],
+        )?;
+        Ok(())
+    }
+    pub fn admit(&self, turn: &str, a: &Admission, revision: &str) -> Result<()> {
+        let tx = self.0.unchecked_transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO revisions VALUES(?,?)",
+            params![a.revision, revision],
+        )?;
+        self.append(turn, &a.id, "admitted", 0, json!(a))?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn request(&self, a: &Admission, r: &Revision) -> Result<Option<Value>> {
+        let mut messages = vec![json!({"role":"system","content":r.system})];
+        let mut q=self.0.prepare("SELECT a.body,c.body FROM events c JOIN events a ON a.attempt=c.attempt AND a.kind='admitted' WHERE c.kind='complete' AND c.seq<=? ORDER BY c.seq")?;
+        let mut rows = q.query([a.cutoff])?;
+        let mut size = r.system.len() + a.text.len();
+        while let Some(row) = rows.next()? {
+            let past: Admission = serde_json::from_str(&row.get::<_, String>(0)?)?;
+            let answer: Value = serde_json::from_str(&row.get::<_, String>(1)?)?;
+            size += past.text.len() + answer["text"].as_str().unwrap_or_default().len() + 64;
+            if size > 2_000_000 {
+                return Ok(None);
+            }
+            messages.push(json!({"role":"user","content":past.text}));
+            messages.push(json!({"role":"assistant","content":answer["text"]}));
+        }
+        messages.push(json!({"role":"user","content":a.text}));
+        Ok(Some(
+            json!({"messages":messages,"model":r.config.model,"max_tokens":r.config.max_tokens,"stream":true}),
+        ))
+    }
+    // Only the conversation projection crosses this boundary. Never send request inputs or reasoning.
+    pub fn page(&self, after: i64) -> Result<Value> {
+        let mut q=self.0.prepare("SELECT seq,attempt,kind,body FROM events WHERE session=1 AND seq>? ORDER BY seq LIMIT 128")?;
+        let mut rows = q.query([after])?;
+        let mut page = vec![];
+        let mut bytes = 0;
+        while let Some(row) = rows.next()? {
+            let kind: String = row.get(2)?;
+            let body: Value = serde_json::from_str(&row.get::<_, String>(3)?)?;
+            let text: String = match kind.as_str() {
+                "admitted" | "failed" => body["text"].as_str().unwrap_or_default().into(),
+                "stream.frame" => body
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|v| v["text"].as_str())
+                    .collect(),
+                _ => String::new(),
+            };
+            bytes += text.len();
+            page.push(json!([
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                kind,
+                text
+            ]));
+            if bytes >= 32768 {
+                break;
+            }
+        }
+        Ok(Value::Array(page))
+    }
+}
