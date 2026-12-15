@@ -33,6 +33,9 @@ impl Runner {
     }
     pub async fn run(&self) -> Result<()> {
         let route = self.shared.borrow().route.clone();
+        let conversation = (route.provider == crate::provider::Provider::OpenCodeGo)
+            .then(|| self.shared.borrow().db.conversation(self.a.session))
+            .transpose()?;
 
         loop {
             let (seq, kind, _, id) = self.shared.borrow().db.last(self.a.session)?;
@@ -79,11 +82,14 @@ impl Runner {
             }
             self.event("intent", intent)?;
             match route
-                .run(request, self.start, |frame| {
+                .run(request, conversation.as_deref(), self.start, |frame| {
                     self.event("stream.frame", frame)
                 })
                 .await
             {
+                Ok(Reply::GoDenied) => {
+                    return self.fail("OpenCode Go 403. Check key and plan access.");
+                }
                 Ok(Reply::Answer(body)) => return self.event("complete", body),
                 Ok(Reply::Plan(plan)) => self.event("plan", plan)?,
                 Err(_) => {

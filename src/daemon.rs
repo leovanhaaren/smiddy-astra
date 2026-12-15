@@ -311,7 +311,7 @@ impl State {
                 };
                 if config.shell_env.values().flatten().any(|k| {
                     k.is_empty()
-                        || matches!(k.as_str(), "OPENROUTER_API_KEY" | "EXPLABS_API_KEY")
+                        || crate::provider::credential(k)
                         || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
                 }) {
                     return Ok(status("Check shell_env names"));
@@ -334,8 +334,7 @@ impl State {
                 || workspace.len() > 4096
                 || !Path::new(&workspace).is_absolute()
                 || config.model.is_empty()
-                || (config.provider == crate::provider::Provider::Explabs
-                    && config.model != "mimo-v2.6-flash")
+                || (!config.provider.is_default() && config.model != "mimo-v2.6-flash")
                 || config.max_tokens == 0
                 || config.max_tokens > 65536
             {

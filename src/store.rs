@@ -79,6 +79,19 @@ impl Store {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?)
     }
+    // Local session numbers repeat across profiles. Hash the immutable first
+    // admission instead of sending a local path or a caller-supplied ID.
+    pub fn conversation(&self, session: i64) -> Result<String> {
+        Ok(self.0.query_row(
+            "SELECT wall_us,attempt FROM events WHERE session=? AND kind='admitted' ORDER BY seq LIMIT 1",
+            [session],
+            |row| {
+                let wall: i64 = row.get(0)?;
+                let attempt: String = row.get(1)?;
+                Ok(hash(format!("{session}:{wall}:{attempt}").as_bytes()))
+            },
+        )?)
+    }
     pub fn last(&self, session: i64) -> Result<(i64, String, String, String)> {
         Ok(self
             .0
