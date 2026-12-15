@@ -112,6 +112,7 @@ impl Runner {
         self.event("tool.intent", intent)?;
         let result = tools::execute(
             action,
+            self.a.cutoff,
             Path::new(&self.a.workspace),
             extra,
             self.r.config.mutations,

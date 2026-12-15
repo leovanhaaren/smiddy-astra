@@ -48,6 +48,8 @@ class Inspector(unittest.TestCase):
                 t.wait('Event JSON')
                 t.wait(title)
                 t.wait('Hello café')
+                # A PTY read can stop halfway through the expanded event.
+                t.wait('\n} ')
                 return t.screen.display.copy()
 
             live = drill()

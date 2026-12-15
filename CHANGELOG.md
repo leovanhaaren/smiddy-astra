@@ -1,5 +1,11 @@
 # Changes
 
+## S6 - Explain the previous failure
+
+- Keep unknown tool outcomes visible in the header even after cancellation.
+- Query a bounded, closed trace through Bash, pinned to the previous attempt's terminal event.
+- Replay recorded tool outcomes without dispatch. Check each request digest and locate the failed exchange.
+
 ## S5 - Repair a failing fixture
 
 - Opt in to exact edits and whole-file writes. Check the original hash or require absence before publishing a change.

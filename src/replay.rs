@@ -1,8 +1,8 @@
 use crate::{
-    provider::Stream,
+    provider::{Reply, Stream},
     store::{Store, hash},
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use std::{
@@ -11,18 +11,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn pieces(db: &Store, id: &str) -> Result<Vec<Value>> {
-    let mut stmt = db
-        .0
-        .prepare("SELECT body FROM events WHERE attempt=? AND kind='stream.frame' ORDER BY seq")?;
-    let mut rows = stmt.query([id])?;
-    let mut out = vec![];
-    while let Some(row) = rows.next()? {
-        let frame: Vec<Value> = serde_json::from_str(&row.get::<_, String>(0)?)?;
-        ensure!(!frame.is_empty() && frame.iter().all(|v| v.get("omitted").is_none()));
-        out.extend(frame);
-    }
-    Ok(out)
+fn fragments(body: Value) -> Result<Vec<Value>> {
+    let frame: Vec<Value> = serde_json::from_value(body)?;
+    ensure!(!frame.is_empty() && frame.iter().all(|v| v.get("omitted").is_none()));
+    Ok(frame)
 }
 
 pub fn run(home: &Path) -> Result<()> {
@@ -36,91 +28,163 @@ pub fn run(home: &Path) -> Result<()> {
     )?);
     let snapshot = source.0.unchecked_transaction()?;
     ensure!(!snapshot.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted','unknown','plan','tool.intent','tool.spawn','tool.output','tool.result')")?.exists([])?);
-    let (turn,id):(String,String)=snapshot.query_row(
-        "SELECT turn,attempt FROM events WHERE kind='admitted' AND (?1 IS NULL OR seq=?1) ORDER BY seq DESC LIMIT 1",
-        [seq],|r|Ok((r.get(0)?,r.get(1)?))
-    )?;
-    let a = source
-        .admission(&id)?
-        .ok_or_else(|| anyhow::anyhow!("admission"))?;
-    ensure!(a.id == id);
+    let (turn,id,admitted):(String,String,i64)=snapshot.query_row(
+        "SELECT turn,attempt,seq FROM events WHERE kind='admitted' AND (?1 IS NULL OR seq=?1) ORDER BY seq DESC LIMIT 1",
+        [seq],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let a = source.admission(&id)?.context("admission")?;
+    ensure!(a.id == id && a.cutoff < admitted);
     let revision = source.revision(&a.revision)?;
-    let request = source
-        .request(&a, &revision)?
-        .ok_or_else(|| anyhow::anyhow!("history"))?;
-    let digest = hash(&serde_json::to_vec(&request)?);
-    let intent = json!({"adapter":"chat/1","cutoff":a.cutoff,"history":"complete-by-seq","revision":a.revision,"sha256":digest});
-    let mut terminal = None;
-    let mut started = false;
+    // Seed with prior history only. Every later request must consume simulated results.
+    let mut request = source
+        .request_at(&a, &revision, admitted)?
+        .context("history")?;
+    let mut events = vec![];
     {
-        let mut stmt = snapshot
-            .prepare("SELECT kind,body,offset_us FROM events WHERE attempt=? ORDER BY seq")?;
-        let mut rows = stmt.query([&id])?;
-        ensure!(
-            rows.next()?
-                .ok_or_else(|| anyhow::anyhow!("missing admission"))?
-                .get::<_, String>(0)?
-                == "admitted"
-        );
+        let mut stmt = snapshot.prepare(
+            "SELECT seq,kind,body,offset_us FROM events WHERE attempt=? AND seq>? ORDER BY seq",
+        )?;
+        let mut rows = stmt.query((&id, admitted))?;
         while let Some(row) = rows.next()? {
-            ensure!(terminal.is_none());
-            let kind: String = row.get(0)?;
-            match kind.as_str() {
-                "intent" if !started => {
-                    ensure!(serde_json::from_str::<Value>(&row.get::<_, String>(1)?)? == intent);
-                    started = true;
-                }
-                "stream.frame" if started => (),
-                "complete" | "failed" | "cancelled" | "interrupted" if started => {
-                    terminal = Some((
-                        kind,
-                        serde_json::from_str::<Value>(&row.get::<_, String>(1)?)?,
-                        row.get::<_, u64>(2)?,
-                    ))
-                }
-                _ => bail!("order"),
-            }
+            let body: Value = serde_json::from_str(&row.get::<_, String>(2)?)?;
+            ensure!(body.get("omitted").is_none());
+            events.push((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                body,
+                row.get::<_, u64>(3)?,
+            ));
         }
     }
-    ensure!(started);
-    let input = pieces(&source, &id)?;
     snapshot.commit()?;
     drop(source);
-    let count = input.len();
-    let order = hash(&serde_json::to_vec(&input)?);
     let fresh = Store::init(Connection::open_in_memory()?)?;
     fresh.admit(&turn, &a, &serde_json::to_string(&revision)?)?;
-    fresh.append(a.session, &turn, &id, "intent", 0, intent)?;
+    let append = |kind: &str, us, body| fresh.append(a.session, &turn, &id, kind, us, body);
+    let mut through = admitted;
+    let mut digests = vec![];
+    let mut input = vec![];
+    let mut results = 0;
+    let mut executing = None;
+    let mut planned = false;
+    let mut open_request = None;
+    let mut settled_at = None;
+    let mut terminal = None;
     let start = Instant::now();
-    let (answer, done) = Stream::default().simulate(input, speed, |frame| {
-        fresh.append(
-            a.session,
-            &turn,
-            &id,
-            "stream.frame",
-            start.elapsed().as_micros() as u64,
-            frame,
-        )
-    })?;
-    let (kind, body, us) =
-        terminal.unwrap_or_else(|| ("interrupted".into(), json!({"truncated":true}), 0));
-    ensure!(us <= 360_000_000);
-    std::thread::sleep(Duration::from_micros(us / speed).saturating_sub(start.elapsed()));
-    if kind == "complete" {
-        ensure!(done && body == json!({"text":answer}));
+    let mut events = events.into_iter().peekable();
+    while let Some((seq, kind, body, us)) = events.next() {
+        ensure!(terminal.is_none() && us <= 360_000_000);
+        let pace = |us| {
+            std::thread::sleep(Duration::from_micros(us / speed).saturating_sub(start.elapsed()))
+        };
+        pace(us);
+        match kind.as_str() {
+            "intent" if !planned && executing.is_none() => {
+                let digest = hash(&serde_json::to_vec(&request)?);
+                let mut expected = json!({"adapter":"chat/1","cutoff":a.cutoff,"history":"complete-by-seq","revision":a.revision,"sha256":digest});
+                if revision.config.tools {
+                    expected["adapter"] = json!("chat/2");
+                    expected["turn_through"] = json!(through);
+                }
+                ensure!(body == expected);
+                digests.push(digest);
+                open_request = Some(digests.len());
+                append(&kind, us, body)?;
+                let mut pieces = vec![];
+                while let Some((_, _, frame, _)) = events.next_if(|(_, k, ..)| k == "stream.frame")
+                {
+                    pieces.extend(fragments(frame)?);
+                }
+                input.extend_from_slice(&pieces);
+                let offered = request["tools"].as_array().map_or(&[][..], Vec::as_slice);
+                let reply = Stream::default().simulate(pieces, start, offered, speed, |frame| {
+                    append("stream.frame", start.elapsed().as_micros() as u64, frame)
+                })?;
+                let Some((settlement_seq, kind, body, us)) = events.next() else {
+                    break;
+                };
+                ensure!(us <= 360_000_000);
+                pace(us);
+                match (kind.as_str(), reply) {
+                    ("plan", Some(Reply::Plan(plan))) => {
+                        ensure!(body == plan);
+                        request["messages"].as_array_mut().unwrap().push(plan);
+                        planned = true;
+                        open_request = None;
+                        settled_at = Some(settlement_seq);
+                    }
+                    ("complete", Some(Reply::Answer(answer))) => {
+                        ensure!(body == json!({"text":answer}));
+                        terminal = Some(kind.clone());
+                    }
+                    ("failed" | "cancelled" | "interrupted", _) => terminal = Some(kind.clone()),
+                    _ => bail!("settlement"),
+                }
+                append(&kind, us, body)?;
+                continue;
+            }
+            "tool.intent" if planned && executing.is_none() => {
+                let (index, call) = fresh.pending(&turn)?.context("missing plan")?;
+                ensure!(
+                    body["index"] == index
+                        && body["id"] == call["id"]
+                        && body["text"] == call["function"]["name"]
+                );
+                executing = Some((index, call));
+            }
+            "tool.spawn" | "tool.output" => {
+                let (index, call) = executing.as_ref().context("missing intent")?;
+                ensure!(body["index"] == *index && call["function"]["name"] == "bash");
+            }
+            "tool.result" => {
+                let (_, call) = executing.take().context("missing intent")?;
+                ensure!(body["role"] == "tool" && body["tool_call_id"] == call["id"]);
+                let value: Value =
+                    serde_json::from_str(body["content"].as_str().context("result")?)?;
+                ensure!(value.get("omitted").is_none());
+                request["messages"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(body.clone());
+                results += 1;
+                through = seq;
+                settled_at = Some(seq);
+            }
+            "failed" | "cancelled" | "interrupted" if executing.is_none() => {
+                terminal = Some(kind.clone())
+            }
+            _ => bail!("order"),
+        }
+        append(&kind, us, body)?;
+        if kind == "tool.result" {
+            planned = fresh.pending(&turn)?.is_some();
+        }
     }
-    fresh.append(a.session, &turn, &id, &kind, us, body)?;
-    ensure!(hash(&serde_json::to_vec(&pieces(&fresh, &id)?)?) == order);
+    ensure!(!digests.is_empty() && executing.is_none());
+    if terminal.is_none() {
+        append("interrupted", 0, json!({"truncated":true}))?;
+    }
     let (_, state, ..) = fresh.last(a.session)?;
-    println!(
-        "{}",
-        json!({
-            "request_sha256":digest,
-            "stream_sha256":order,
-            "fragments":count,
-            "terminal":state,
-            "failure_after":(state!="complete").then_some(count)
-        })
-    );
+    let mut replayed = vec![];
+    let mut stmt = fresh
+        .0
+        .prepare("SELECT body FROM events WHERE kind='stream.frame' ORDER BY seq")?;
+    for row in stmt.query_map([], |r| r.get::<_, String>(0))? {
+        replayed.extend(fragments(serde_json::from_str(&row?)?)?);
+    }
+    ensure!(replayed == input);
+    let mut report = json!({"request_sha256":digests[0],"stream_sha256":hash(&serde_json::to_vec(&input)?),"fragments":input.len(),"terminal":state,"failure_after":(state!="complete").then_some(input.len())});
+    if revision.config.tools {
+        report["requests"] = json!(digests);
+        report["simulated_results"] = json!(results);
+        if state != "complete" && open_request.is_none() {
+            report["failure_after_event"] = json!(settled_at);
+        }
+        report["failure_request"] = if state == "complete" {
+            Value::Null
+        } else {
+            json!(open_request)
+        };
+    }
+    println!("{report}");
     Ok(())
 }

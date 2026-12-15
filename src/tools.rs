@@ -159,6 +159,7 @@ pub enum Progress<'a> {
 }
 async fn bash(
     command: String,
+    cutoff: i64,
     cwd: &Path,
     extra: &[String],
     notify: impl Fn(Progress<'_>) -> Result<()>,
@@ -180,6 +181,13 @@ async fn bash(
             cmd.env(key, value);
         }
     }
+    cmd.env("SMIDDY_HOME", env::current_dir()?)
+        .env("SMIDDY_BIN", env::current_exe()?)
+        .env("SMIDDY_PREVIOUS", cutoff.to_string())
+        .env(
+            "SMIDDY_INSPECT",
+            if crate::trace::enabled() { "1" } else { "0" },
+        );
     let mut child = cmd
         .args(["--noprofile", "--norc", "-c", &command])
         .current_dir(cwd)
@@ -236,6 +244,7 @@ async fn bash(
 }
 pub async fn execute(
     action: Prepared,
+    cutoff: i64,
     cwd: &Path,
     extra: &[String],
     mutations: bool,
@@ -251,6 +260,6 @@ pub async fn execute(
             )
         }
         Prepared::Change(change) => change.execute().await,
-        Prepared::Bash(cmd) => bash(cmd, cwd, extra, notify).await,
+        Prepared::Bash(cmd) => bash(cmd, cutoff, cwd, extra, notify).await,
     }
 }

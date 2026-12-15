@@ -26,3 +26,4 @@ jobs:
           "$RUNNER_TEMP/pty/bin/python" tests/workspace.py target/release/smiddy
           "$RUNNER_TEMP/pty/bin/python" tests/tools.py target/release/smiddy
           "$RUNNER_TEMP/pty/bin/python" tests/repair.py target/release/smiddy
+          "$RUNNER_TEMP/pty/bin/python" tests/diagnose.py target/release/smiddy
