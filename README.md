@@ -17,6 +17,26 @@ The exercise opens the same conversation again and changes the system prompt fro
 Wait for the first answer, then send another question and compare the endings.
 Use Ctrl+Q to leave each visit. The exercise removes its temporary data after visit three.
 
+## Switch daemon builds
+
+Run `cargo build --locked` as well as the release build above, then:
+```sh
+uv run --no-project --with pyte==0.8.2 python tests/handoff.py target/release/smiddy target/debug/smiddy
+```
+This switches between two distinct build hashes of the same compatible source. For a real upgrade run it with both versioned executables, predecessor first. Keep both immutable. Both must implement the same handoff, event, recovery and wire contracts. Bump the compatibility tag in `src/handoff.rs` for breaking changes. This is not a migration from pre-handoff releases.
+
+Only in a trusted profile, start the original daemon with `SMIDDY_HANDOFF=1`. This authorizes **any socket client, including model-directed Bash, to run arbitrary executables with the full daemon environment**. The build hash detects accidental replacements, not malicious code. To disable new handoffs, stop cleanly and restart without the variable.
+
+Build and test to a separate path. From Bash in the session, for example:
+
+```sh
+"$SMIDDY_BIN" handoff ./build-next/release/smiddy 'Check the failing test in session 1'
+```
+
+The command schedules the switch and returns without waiting for its own turn. Don't put secrets in notes. New turns pause for drain; if work is still running after ten seconds, the switch is postponed, not retried. Observers restart off.
+Run `smiddy handoff` in the same profile to read the phase, selected build SHA-256 and quoted note. Wait for Trial, check the hash and send a new prompt yourself. Attached terminals reconnect; if needed reopen with either compatible binary. Stop cleanly to make the trial Active before scheduling another upgrade.
+If the trial crashes, the next launch reverts to the predecessor on the **current** log. To switch back after promotion, schedule the old executable. If a pinned executable is missing or changed, restore it at the recorded path. Keep private `recovery-*.db` snapshots for disaster recovery only; never replace the current log with a snapshot to downgrade. Budget an extra database copy per switch.
+
 ## Switch while typing
 
 In the exercise above, send a message, start a draft and press Ctrl+P.

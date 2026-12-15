@@ -1,5 +1,6 @@
 mod claude;
 mod daemon;
+mod handoff;
 mod provider;
 mod replay;
 mod store;
@@ -25,6 +26,10 @@ fn build() -> &'static str {
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
     Create,
+    Handoff {
+        target: String,
+        note: String,
+    },
     Observer {
         mode: String,
     },
@@ -113,10 +118,24 @@ fn run() -> Result<()> {
     let home = profile(!matches!(command.as_deref(), Some("trace" | "replay")))?;
     match command.as_deref() {
         Some("trace") if trace::enabled() => trace::closed(&home),
-        Some("daemon") => {
+        Some("daemon" | "candidate") => {
             env::set_current_dir(home)?;
-            daemon::run()
+            handoff::launch(command.as_deref() == Some("candidate"))
         }
+        Some("handoff") if env::args().len() == 4 => {
+            let target = fs::canonicalize(env::args().nth(2).unwrap())?;
+            let note = env::args().nth(3).unwrap();
+            let cmd = Command::Handoff {
+                target: target
+                    .to_str()
+                    .ok_or_else(|| anyhow::anyhow!("path"))?
+                    .into(),
+                note,
+            };
+            ensure!(ui::send(&home, &cmd, false)?["status"] == "scheduled");
+            Ok(())
+        }
+        Some("handoff") if env::args().len() == 2 => handoff::status(&home),
         Some("replay") if trace::enabled() => replay::run(&home),
         Some("observer") if env::args().len() == 3 => {
             let mode = env::args().nth(2).unwrap();

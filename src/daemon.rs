@@ -27,6 +27,7 @@ struct State {
     route: Route,
     fault: bool,
     draining: bool,
+    handoff: Option<Instant>,
     jobs: std::collections::HashMap<i64, (AbortHandle, Instant)>,
     generation: String,
     changed: Rc<Notify>,
@@ -162,11 +163,26 @@ impl State {
     }
     fn command(&mut self, shared: Shared, cmd: Command) -> Result<Value> {
         if matches!(cmd, Command::Stop) {
+            if self.handoff.is_some() {
+                return Ok(status("busy"));
+            }
             self.draining = true;
             return Ok(status("stopping"));
         }
         if self.fault {
             return Ok(status("storage fault"));
+        }
+        if let Command::Handoff { target, note } = cmd {
+            if self.draining
+                || !self.route.safe(&note)
+                || !self.route.safe(&target)
+                || handoff::schedule(target, note).is_err()
+            {
+                return Ok(status("rejected"));
+            }
+            self.draining = true;
+            self.handoff = Some(Instant::now());
+            return Ok(status("scheduled"));
         }
         if let Command::Trace { cursor } = cmd {
             return if trace::enabled() {
@@ -411,7 +427,7 @@ mod runner;
 use runner::Runner;
 async fn serve(mut socket: UnixStream, state: Shared) -> Result<()> {
     ensure!(socket.peer_cred()?.uid() == uid());
-    let hello = json!({"protocol":1,"build":build(),"pid":std::process::id()});
+    let hello = handoff::hello();
     socket.write_all(format!("{hello}\n").as_bytes()).await?;
     let mut line = String::new();
     BufReader::new((&mut socket).take(256 * 1024))
@@ -449,7 +465,7 @@ async fn serve(mut socket: UnixStream, state: Shared) -> Result<()> {
     socket.write_all(line.as_bytes()).await?;
     Ok(())
 }
-async fn listen() -> Result<()> {
+async fn listen(candidate: bool) -> Result<bool> {
     build();
     let socket = Path::new(SOCKET);
     if check_socket(socket)? {
@@ -476,9 +492,13 @@ async fn listen() -> Result<()> {
         generation: uuid::Uuid::new_v4().to_string(),
         fault: false,
         draining: false,
+        handoff: None,
         changed: Rc::new(Notify::new()),
     }));
     let listener = UnixListener::bind(socket)?;
+    if candidate {
+        handoff::ready(&shared.borrow().db.0)?;
+    }
     for (session, _) in sessions {
         let mut s = shared.borrow_mut();
         let (.., kind, turn, id) = s.db.last(session)?;
@@ -508,25 +528,35 @@ async fn listen() -> Result<()> {
         tokio::select! {res=listener.accept()=>{
         let (stream,_)=res?;let state=shared.clone();task::spawn_local(async move{let _permit=permit;let _=timeout(Duration::from_secs(5),serve(stream,state)).await;});},
         _=tokio::time::sleep(Duration::from_millis(100))=>{}}
-        let s = shared.borrow();
-        if s.draining && s.jobs.is_empty() && s.observer.idle() {
-            break;
+        let mut s = shared.borrow_mut();
+        if s.handoff
+            .is_some_and(|t| t.elapsed() >= Duration::from_secs(10) || s.fault)
+        {
+            // A failed state write must not interrupt a still-running tool.
+            if handoff::postpone().is_err() {
+                continue;
+            }
+            s.handoff = None;
+            s.draining = false;
+        }
+        if s.draining && s.jobs.is_empty() && s.observer.idle() && s.loading.try_lock().is_ok() {
+            if s.handoff.is_some() && handoff::prepare(&s.db.0).is_err() {
+                handoff::postpone()?;
+                s.handoff = None;
+                s.draining = false;
+                continue;
+            }
+            fs::remove_file(socket)?;
+            ensure!(!s.fault);
+            return Ok(s.handoff.is_some());
         }
     }
-    fs::remove_file(socket)?;
-    Ok(())
 }
-pub fn run() -> Result<()> {
-    let lock = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open("daemon.lock")?;
-    lock.try_lock()?;
+pub fn run(candidate: bool) -> Result<bool> {
     task::LocalSet::new().block_on(
         &tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?,
-        listen(),
+        listen(candidate),
     )
 }
