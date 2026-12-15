@@ -3,6 +3,7 @@ use crate::trace::{Cursor, Level};
 use std::collections::VecDeque;
 
 pub(super) struct Inspector {
+    session: i64,
     home: PathBuf,
     level: Level,
     row: Value,
@@ -10,14 +11,16 @@ pub(super) struct Inspector {
     expanded: bool,
     scroll: usize,
     following: bool,
+    pub moved: bool,
     refresh: bool,
     pending: Option<(Cursor, mpsc::Receiver<Value>)>,
     keys: VecDeque<KeyCode>,
     error: bool,
 }
 impl Inspector {
-    pub fn open(home: PathBuf) -> Self {
+    pub fn open(home: PathBuf, session: i64, anchor: Option<i64>) -> Self {
         let mut view = Self {
+            session,
             home,
             level: Level::Turn,
             row: Value::Null,
@@ -25,16 +28,18 @@ impl Inspector {
             expanded: false,
             scroll: 0,
             following: false,
+            moved: false,
             refresh: false,
             pending: None,
             keys: VecDeque::new(),
             error: false,
         };
-        view.seek(Level::Turn, i64::MAX, false);
+        view.seek(Level::Turn, anchor.unwrap_or(i64::MAX), false);
         view
     }
     fn seek(&mut self, level: Level, seq: i64, forward: bool) {
         let cursor = Cursor {
+            session: self.session,
             level,
             seq,
             forward,
@@ -52,6 +57,7 @@ impl Inspector {
         self.refresh = true;
     }
     pub fn key(&mut self, key: KeyCode) {
+        self.moved = true;
         if self.keys.len() < 64 {
             self.keys.push_back(key)
         }
@@ -230,7 +236,7 @@ impl Inspector {
             body,
         );
         f.render_widget(
-            "Up/Down move  Enter open  Esc back  End follow  PgUp/PgDn scroll  Ctrl+O chat",
+            "Up/Down move  Enter open  Esc back  End follow  PgUp/PgDn scroll  Ctrl+O back",
             help,
         );
     }

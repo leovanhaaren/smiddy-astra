@@ -22,28 +22,46 @@ fn build() -> &'static str {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+    Create,
+    Seen {
+        session: i64,
+        seq: i64,
+    },
     Trace {
         cursor: trace::Cursor,
     },
     Watch {
         after: i64,
+        generation: String,
     },
     Status {
         id: String,
     },
     Submit {
+        #[serde(default = "first", skip_serializing_if = "is_first")]
+        session: i64,
         id: String,
         text: String,
         workspace: String,
     },
     Retry {
+        #[serde(default = "first", skip_serializing_if = "is_first")]
+        session: i64,
         id: String,
         target: String,
     },
     Cancel {
+        #[serde(default = "first", skip_serializing_if = "is_first")]
+        session: i64,
         target: String,
     },
     Stop,
+}
+fn first() -> i64 {
+    1
+}
+fn is_first(session: &i64) -> bool {
+    *session == 1
 }
 fn uid() -> u32 {
     unsafe { libc::geteuid() }

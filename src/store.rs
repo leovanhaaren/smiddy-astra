@@ -26,6 +26,8 @@ pub struct Revision {
 
 #[derive(Serialize, Deserialize)]
 pub struct Admission {
+    #[serde(default = "crate::first")]
+    pub session: i64,
     pub id: String,
     pub digest: String,
     pub revision: String,
@@ -45,6 +47,8 @@ impl Store {
     }
     pub fn init(db: Connection) -> Result<Self> {
         db.execute_batch("PRAGMA synchronous=FULL;
+ CREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY,seen INTEGER NOT NULL DEFAULT 0);
+ INSERT OR IGNORE INTO sessions(id) VALUES(1);
  CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY,body TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS events(seq INTEGER PRIMARY KEY, version INTEGER NOT NULL DEFAULT 1,
  session INTEGER NOT NULL DEFAULT 1, turn TEXT NOT NULL,step INTEGER NOT NULL DEFAULT 1,
@@ -54,15 +58,22 @@ impl Store {
  CREATE INDEX IF NOT EXISTS timeline ON events(session,seq);
  CREATE UNIQUE INDEX IF NOT EXISTS admission ON events(attempt) WHERE kind='admitted';
  CREATE UNIQUE INDEX IF NOT EXISTS terminal ON events(attempt) WHERE kind IN ('complete','cancelled','failed','interrupted');")?;
-        ensure!(!db.prepare("SELECT 1 FROM events WHERE version!=1 OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted')")?.exists([])?);
+        ensure!(!db.prepare("SELECT 1 FROM events WHERE version!=CASE session WHEN 1 THEN 1 ELSE 2 END OR kind NOT IN ('admitted','intent','stream.frame','complete','failed','cancelled','interrupted')")?.exists([])?);
         Ok(Self(db))
     }
-    pub fn last(&self) -> Result<(i64, String, String, String)> {
+    pub fn sessions(&self) -> Result<Vec<(i64, i64)>> {
+        Ok(self
+            .0
+            .prepare("SELECT id,seen FROM sessions ORDER BY id")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub fn last(&self, session: i64) -> Result<(i64, String, String, String)> {
         Ok(self
             .0
             .query_row(
-                "SELECT seq,kind,turn,attempt FROM events ORDER BY seq DESC LIMIT 1",
-                [],
+                "SELECT seq,kind,turn,attempt FROM events WHERE session=? ORDER BY seq DESC LIMIT 1",
+                [session],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?
@@ -86,11 +97,20 @@ impl Store {
         ensure!(hash(s.as_bytes()) == id);
         Ok(serde_json::from_str(&s)?)
     }
-    pub fn append(&self, turn: &str, id: &str, kind: &str, us: u64, body: Value) -> Result<()> {
+    pub fn append(
+        &self,
+        session: i64,
+        turn: &str,
+        id: &str,
+        kind: &str,
+        us: u64,
+        body: Value,
+    ) -> Result<()> {
         let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as i64;
         self.0.execute(
-            "INSERT INTO events(turn,attempt,wall_us,offset_us,kind,body) VALUES(?,?,?,?,?,?)",
-            params![turn, id, wall, us, kind, body.to_string()],
+            // S1/S2 read one global history. Make them reject profiles with multiple conversations.
+            "INSERT INTO events(version,session,turn,attempt,wall_us,offset_us,kind,body) VALUES(CASE ?1 WHEN 1 THEN 1 ELSE 2 END,?1,?2,?3,?4,?5,?6,?7)",
+            params![session,turn, id, wall, us, kind, body.to_string()],
         )?;
         Ok(())
     }
@@ -100,14 +120,14 @@ impl Store {
             "INSERT OR IGNORE INTO revisions VALUES(?,?)",
             params![a.revision, revision],
         )?;
-        self.append(turn, &a.id, "admitted", 0, json!(a))?;
+        self.append(a.session, turn, &a.id, "admitted", 0, json!(a))?;
         tx.commit()?;
         Ok(())
     }
     pub fn request(&self, a: &Admission, r: &Revision) -> Result<Option<Value>> {
         let mut messages = vec![json!({"role":"system","content":r.system})];
-        let mut q=self.0.prepare("SELECT a.body,c.body FROM events c JOIN events a ON a.attempt=c.attempt AND a.kind='admitted' WHERE c.kind='complete' AND c.seq<=? ORDER BY c.seq")?;
-        let mut rows = q.query([a.cutoff])?;
+        let mut q=self.0.prepare("SELECT a.body,c.body FROM events c JOIN events a ON a.attempt=c.attempt AND a.kind='admitted' WHERE c.kind='complete' AND c.session=? AND c.seq<=? ORDER BY c.seq")?;
+        let mut rows = q.query([a.session, a.cutoff])?;
         let mut size = r.system.len() + a.text.len();
         while let Some(row) = rows.next()? {
             let past: Admission = serde_json::from_str(&row.get::<_, String>(0)?)?;
@@ -126,7 +146,9 @@ impl Store {
     }
     // Only the conversation projection crosses this boundary. Never send request inputs or reasoning.
     pub fn page(&self, after: i64) -> Result<Value> {
-        let mut q=self.0.prepare("SELECT seq,attempt,kind,body FROM events WHERE session=1 AND seq>? ORDER BY seq LIMIT 128")?;
+        let mut q = self.0.prepare(
+            "SELECT seq,attempt,kind,body,session FROM events WHERE seq>? ORDER BY seq LIMIT 128",
+        )?;
         let mut rows = q.query([after])?;
         let mut page = vec![];
         let mut bytes = 0;
@@ -148,7 +170,8 @@ impl Store {
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 kind,
-                text
+                text,
+                row.get::<_, i64>(4)?
             ]));
             if bytes >= 32768 {
                 break;

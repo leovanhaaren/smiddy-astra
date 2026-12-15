@@ -18,6 +18,7 @@ pub enum Level {
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Cursor {
+    pub session: i64,
     pub level: Level,
     pub seq: i64,
     pub forward: bool,
@@ -37,16 +38,16 @@ pub fn page(db: &Store, cursor: Cursor) -> Result<Value> {
     };
     let sql = format!("SELECT seq,version,turn,step,attempt,wall_us,offset_us,kind,
         CASE WHEN kind='complete' THEN json_object('text_bytes',length(cast(json_extract(body,'$.text') as blob)),'source','stream.frame') ELSE body END
-        FROM events WHERE seq {cmp} ? {filter} ORDER BY seq {order} LIMIT 1");
+        FROM events WHERE session=? AND seq {cmp} ? {filter} ORDER BY seq {order} LIMIT 1");
     let mut stmt = db.0.prepare(&sql)?;
-    let mut rows = stmt.query([cursor.seq])?;
+    let mut rows = stmt.query([cursor.session, cursor.seq])?;
     let Some(row) = rows.next()? else {
         return Ok(Value::Null);
     };
     let kind: String = row.get(7)?;
     let body: Value = serde_json::from_str(&row.get::<_, String>(8)?)?;
     let mut result = json!({
-        "session": 1,
+        "session": cursor.session,
         "seq": row.get::<_,i64>(0)?,
         "version": row.get::<_,i64>(1)?,
         "turn": row.get::<_,String>(2)?,

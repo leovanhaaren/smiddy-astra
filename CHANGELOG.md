@@ -1,5 +1,12 @@
 # Changes
 
+## S3 - Switch while typing
+
+- Ctrl+P opens Workspace. Run sessions concurrently, keep separate drafts and return to the same trace selection.
+- Distinguish unread answers from failures needing action. Seen markers survive restart.
+- Added a PTY capacity ladder and drain the baseline's setup terminal before closing it.
+- Back up before upgrading: older builds refuse logs containing multi-session events.
+
 ## S2 - Inspect a live reply
 
 - Open Ctrl+O to follow committed chunks or inspect their timing and JSON after restart.
