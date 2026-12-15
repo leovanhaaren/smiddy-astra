@@ -1,6 +1,8 @@
 mod daemon;
 mod provider;
+mod replay;
 mod store;
+mod trace;
 mod ui;
 use anyhow::{Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,9 @@ fn build() -> &'static str {
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
 enum Command {
+    Trace {
+        cursor: trace::Cursor,
+    },
     Watch {
         after: i64,
     },
@@ -85,6 +90,7 @@ fn run() -> Result<()> {
             env::set_current_dir(home)?;
             daemon::run()
         }
+        Some("replay") if trace::enabled() => replay::run(&home),
         Some("stop") => {
             ensure!(ui::send(&home, &Command::Stop, false)?["status"] == "stopping");
             Ok(())

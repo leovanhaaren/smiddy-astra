@@ -139,6 +139,13 @@ impl State {
         if self.fault {
             return Ok(status("storage fault"));
         }
+        if let Command::Trace { cursor } = cmd {
+            return if trace::enabled() {
+                trace::page(&self.db, cursor)
+            } else {
+                Ok(status("disabled"))
+            };
+        }
         if let Command::Watch { after } = cmd {
             return self.db.page(after);
         }

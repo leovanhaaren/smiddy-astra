@@ -1,3 +1,4 @@
+mod inspector;
 use super::*;
 use ratatui::{
     crossterm::{
@@ -304,6 +305,11 @@ impl Chat {
         } else {
             " Ctrl+U restore draft   Ctrl+Q detach"
         };
+        let help = if trace::enabled() {
+            format!("{help}   Ctrl+O inspect")
+        } else {
+            help.to_owned()
+        };
         f.render_widget(help, hint);
     }
 }
@@ -316,14 +322,31 @@ pub fn run(home: PathBuf) -> Result<()> {
         terminal.draw(|f| chat.draw(f))?;
         let args = (home.clone(), tx.clone());
         thread::spawn(move || watch(args.0, args.1));
+        let mut inspector: Option<inspector::Inspector> = None;
         let mut dirty = false;
         loop {
             for u in rx.try_iter().take(8) {
+                if let Some(view) = &mut inspector
+                    && matches!(u, Update::Page(_) | Update::Online)
+                {
+                    view.changed();
+                }
                 chat.update(u);
                 dirty = true
             }
+            if let Some(view) = &mut inspector
+                && !view.tick(&mut dirty)
+            {
+                inspector = None;
+            }
             if dirty {
-                terminal.draw(|f| chat.draw(f))?;
+                terminal.draw(|f| {
+                    if let Some(view) = &mut inspector {
+                        view.draw(f)
+                    } else {
+                        chat.draw(f)
+                    }
+                })?;
                 dirty = false
             }
             if !event::poll(Duration::from_millis(12))? {
@@ -332,7 +355,7 @@ pub fn run(home: PathBuf) -> Result<()> {
             dirty = true;
             let k = match event::read()? {
                 Event::Key(k) => k,
-                Event::Paste(text) => {
+                Event::Paste(text) if inspector.is_none() => {
                     for c in safe(&text).replace('\n', " ").chars() {
                         chat.type_char(c)
                     }
@@ -348,6 +371,20 @@ pub fn run(home: PathBuf) -> Result<()> {
             let target = chat.target.clone();
             let cmd = match (ctrl, k.code) {
                 (true, KeyCode::Char('q')) => return Ok(()),
+                (true, KeyCode::Char('o')) if trace::enabled() => {
+                    inspector = if inspector.is_none() {
+                        Some(inspector::Inspector::open(home.clone()))
+                    } else {
+                        None
+                    };
+                    continue;
+                }
+                (_, code) if inspector.is_some() => {
+                    if let Some(view) = &mut inspector {
+                        view.key(code);
+                    }
+                    continue;
+                }
                 (_, KeyCode::PageUp) => {
                     chat.scroll = chat.scroll.saturating_add(8).min(chat.history.len());
                     continue;

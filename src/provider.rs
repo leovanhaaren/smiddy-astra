@@ -107,7 +107,7 @@ impl Route {
         }
     }
 }
-struct Stream {
+pub(crate) struct Stream {
     frame: Vec<Value>,
     pending: Vec<Value>,
     answer: String,
@@ -215,6 +215,11 @@ impl Stream {
             ensure!(self.pending.len() < 128);
             return Ok(false);
         }
+        self.pack(done, commit)?;
+        ensure!(!self.masked, "redacted");
+        Ok(done)
+    }
+    fn pack(&mut self, done: bool, commit: &mut impl FnMut(Value) -> Result<()>) -> Result<()> {
         let first = !self.visible && !self.answer.is_empty();
         self.visible |= first;
         for v in std::mem::take(&mut self.pending) {
@@ -231,7 +236,60 @@ impl Stream {
         if first || done || self.finish || self.masked || Instant::now() >= self.deadline {
             self.flush(commit)?
         }
-        ensure!(!self.masked, "redacted");
-        Ok(done)
+        Ok(())
+    }
+
+    // Offline input is already normalized. Never recreate unrecorded wire bytes or credentials.
+    pub fn simulate(
+        mut self,
+        pieces: Vec<Value>,
+        speed: u64,
+        mut commit: impl FnMut(Value) -> Result<()>,
+    ) -> Result<(String, bool)> {
+        let start = Instant::now();
+        let mut last = 0;
+        let mut done = false;
+        for piece in pieces {
+            let us = piece["us"]
+                .as_u64()
+                .ok_or_else(|| anyhow::anyhow!("time"))?;
+            ensure!(!done && us >= last && us <= 360_000_000);
+            last = us;
+            let at = start + Duration::from_micros(us / speed);
+            if !self.frame.is_empty() && self.deadline <= at {
+                std::thread::sleep(self.deadline.saturating_duration_since(Instant::now()));
+                self.flush(&mut commit)?;
+            }
+            std::thread::sleep(at.saturating_duration_since(Instant::now()));
+            ensure!(
+                piece
+                    .as_object()
+                    .is_some_and(|obj| obj.keys().all(|k| matches!(
+                        k.as_str(),
+                        "us" | "finish" | "done" | "usage" | "text" | "reasoning"
+                    )))
+            );
+            for field in ["text", "reasoning"] {
+                if let Some(value) = piece.get(field) {
+                    let text = value.as_str().ok_or_else(|| anyhow::anyhow!("fragment"))?;
+                    ensure!(!self.finish || text.is_empty());
+                    if field == "text" {
+                        self.answer.push_str(text);
+                    }
+                }
+            }
+            if piece.get("finish").is_some() {
+                ensure!(piece["finish"] == "stop");
+                self.finish = true;
+            }
+            if piece.get("done").is_some() {
+                ensure!(piece["done"] == true && self.finish);
+                done = true;
+            }
+            self.pending.push(piece);
+            self.pack(done, &mut commit)?;
+        }
+        self.flush(&mut commit)?;
+        Ok((self.answer, done))
     }
 }
