@@ -1,0 +1,101 @@
+mod daemon;
+mod provider;
+mod store;
+mod ui;
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    env, fs, io,
+    os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt},
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+const SOCKET: &str = "agent.sock";
+const LIMIT: u64 = 1024 * 1024;
+fn build() -> &'static str {
+    static BUILD: OnceLock<String> = OnceLock::new();
+    BUILD.get_or_init(|| store::hash(&fs::read(env::current_exe().unwrap()).unwrap()))
+}
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+enum Command {
+    Watch {
+        after: i64,
+    },
+    Status {
+        id: String,
+    },
+    Submit {
+        id: String,
+        text: String,
+        workspace: String,
+    },
+    Retry {
+        id: String,
+        target: String,
+    },
+    Cancel {
+        target: String,
+    },
+    Stop,
+}
+fn uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+fn check_socket(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => {
+            ensure!(m.file_type().is_socket() && m.uid() == uid() && m.mode() & 0o077 == 0);
+            Ok(true)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+fn profile() -> Result<PathBuf> {
+    let home = match env::var_os("SMIDDY_HOME") {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(env::var("HOME")?).join(".smiddy"),
+    };
+    ensure!(home.is_absolute() && home.join(SOCKET).as_os_str().len() < 104);
+    match fs::DirBuilder::new().mode(0o700).create(&home) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+        Err(e) => return Err(e.into()),
+    }
+    let m = fs::symlink_metadata(&home)?;
+    ensure!(m.is_dir() && m.uid() == uid() && m.mode() & 0o077 == 0);
+    let home = home.canonicalize()?;
+    for p in home.ancestors().skip(1) {
+        let m = p.metadata()?;
+        ensure!(
+            (m.uid() == uid() || m.uid() == 0) && (m.mode() & 0o022 == 0 || m.mode() & 0o1000 != 0)
+        );
+    }
+    Ok(home)
+}
+fn run() -> Result<()> {
+    unsafe {
+        libc::umask(0o077);
+    }
+    let home = profile()?;
+    match env::args().nth(1).as_deref() {
+        Some("daemon") => {
+            env::set_current_dir(home)?;
+            daemon::run()
+        }
+        Some("stop") => {
+            ensure!(ui::send(&home, &Command::Stop, false)?["status"] == "stopping");
+            Ok(())
+        }
+        None => ui::run(home),
+        _ => bail!("usage"),
+    }
+}
+fn main() {
+    if run().is_err() {
+        eprintln!("smiddy: check profile permissions, configuration and daemon state");
+        std::process::exit(1)
+    }
+}
